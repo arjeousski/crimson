@@ -3,7 +3,7 @@
 //! [`crate::moe_static_pin::EXT_TABLE`].
 //!
 //! Lifecycle (XT78 fact-find, 2026-12-14): the ext band `[ext_n_pool, n_slots_max)` is cleared at
-//! every prefill chunk start (`invalidate_scratch_caches` → `MoeCache::invalidate_extra`, which
+//! every prefill chunk start (`invalidate_scratch_caches` → `MoeCache::invalidate_ext`, which
 //! rewinds `filled` to the pool boundary) and re-registered once per request at prompt end
 //! (`Machine::prompt_done` → `Decoder::moe_preload` → XT77b `register_extras`). The single
 //! "MOE_PIN_EXT(end)" log line in the XT79 window was the one-shot `LOGGED_EXT` guard, not
@@ -91,7 +91,7 @@ fn pin_seed(current: u16) -> u16 {
     current.clamp(PIN_SEED_FREQ, SEED_CAP)
 }
 
-/// Bumped by every ext-band invalidation (`MoeCache::invalidate_extra` /
+/// Bumped by every ext-band invalidation (`MoeCache::invalidate_ext` /
 /// `reset_after_prefill`). The machine is single-threaded at prompt time; SeqCst used
 /// consistently for all epoch atomics.
 static BAND_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -99,7 +99,7 @@ static BAND_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// collide with a realistic epoch count).
 static LAST_REPIN_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Called by `MoeCache::invalidate_extra` / `reset_after_prefill`: the ext band was wiped, so
+/// Called by `MoeCache::invalidate_ext` / `reset_after_prefill`: the ext band was wiped, so
 /// the next [`repin`] must run (bump allocation into the rewound band is clean again).
 pub(crate) fn note_band_invalidation() {
     BAND_EPOCH.fetch_add(1, Ordering::SeqCst);
@@ -111,7 +111,7 @@ fn should_repin(last: u64, cur: u64) -> bool {
 }
 /// Request-end hook, called from `Decoder::moe_preload` next to the XT77b `register_extras`:
 /// re-select the ext-band pin set from live touch frequency and register it. The band was cleared
-/// by this request's first prefill chunk (`invalidate_extra`), so every registration is a fresh
+/// by this request's first prefill chunk (`invalidate_ext`), so every registration is a fresh
 /// allocation + DMA — the same lifecycle as the static `EXT_TABLE` path, minus its snapshot check.
 /// No-op unless `MOE_DYNAMIC_PIN=1`. Never fails: DMA errors log and the next request retries.
 pub(crate) fn repin(mc: &mut MoeCache, gpu: &Gpu) {

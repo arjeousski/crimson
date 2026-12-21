@@ -15,11 +15,11 @@
 768 crates/engine/src/decode/step.rs
 404 crates/engine/src/decode/tier.rs
 654 crates/engine/src/decode/window.rs
-1986 crates/engine/src/moe_cache.rs
+2285 crates/engine/src/moe_cache.rs
 552 crates/engine/src/moe.rs
 401 crates/engine/src/spec/machine.rs
 524 crates/engine/src/spec/session.rs
-514 crates/engine/src/spec/shelf.rs
+516 crates/engine/src/spec/shelf.rs
 407 crates/engine/src/spec/victim.rs
 418 crates/engine/src/weights.rs
 543 crates/gpu/src/exec.rs

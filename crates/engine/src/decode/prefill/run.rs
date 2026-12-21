@@ -679,7 +679,7 @@ impl<'g> Decoder<'g> {
         }
         let res_off = pf.a.res - pf.buf.addr;
         // XT29 v2 window B: the gap between the residual region and the planes tail is dead during
-        // decode (head of the fam region) — a second extension range. `attach` requires A's offset
+        // decode (head of the fam region) — a second extension range. `attach_windows` requires A's offset
         // slot-aligned (0 here) and rounds B's start UP to the next slot multiple (XT33); in the
         // infeasible path `scratch_planes_total == 0`, so B runs to the scratch end (the planes
         // live in the pool tail there).
@@ -695,7 +695,7 @@ impl<'g> Decoder<'g> {
         let mut mc = self.moe_cache.take();
         let attached = mc.as_ref().is_some_and(|m| m.ext_attached());
         if !attached && let Some(mc) = mc.as_mut() {
-            mc.attach(
+            mc.attach_windows(
                 self.gpu,
                 &pf.buf,
                 0,
@@ -733,7 +733,7 @@ impl<'g> Decoder<'g> {
             return Ok(());
         }
         if let Some(mc) = self.moe_cache.as_mut() {
-            mc.invalidate_extra();
+            mc.invalidate_ext();
         }
         self.slot_top = [u32::MAX; 2];
         Ok(())

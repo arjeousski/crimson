@@ -26,7 +26,7 @@
 //! [`register_extras`] runs from the preload path (`Decoder::moe_preload`, called by `prompt_done`)
 //! before the first decode round, and the per-chunk hook places base pins only. The ~62 MiB
 //! placement DMA then happens once per request instead of once per chunk: intermediate registrations
-//! only ever owned slots in the gap between a chunk end and the next chunk-start `invalidate_extra`,
+//! only ever owned slots in the gap between a chunk end and the next chunk-start `invalidate_ext`,
 //! during which nothing looks anything up.
 //!
 //! Placement is eviction-aware (XT67 bugfix 2026-12-13): `reset_and_register` snapshots slot

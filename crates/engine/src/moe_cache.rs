@@ -14,6 +14,115 @@ use std::time::Instant;
 const NONE: u16 = u16::MAX;
 const N_EXP: usize = N_EXPERT as usize;
 
+/// Resolves a slot's device address (v2 storage-backend abstraction): slots `[0, ext_n_pool)`
+/// live in the dedicated pool, `[ext_n_pool, ...)` in the attached ext region starting at
+/// `ext_base`. Pure so the boundary behaviour is testable without a GPU.
+fn slot_addr(pool_addr: u64, ext_base: u64, ext_n_pool: usize, slot: u16, slot_bytes: u64) -> u64 {
+    if (slot as usize) < ext_n_pool {
+        pool_addr + slot as u64 * slot_bytes
+    } else {
+        ext_base + (slot as usize - ext_n_pool) as u64 * slot_bytes
+    }
+}
+
+/// Extension slots an attach may add without pushing any slot id to or above [`NONE`] (slot ids
+/// are u16 and `NONE` means "absent"); 0 when the space is exhausted.
+fn ext_attach_extra(n_slots: usize, n_extra: usize) -> usize {
+    n_extra.min((NONE as usize).saturating_sub(n_slots))
+}
+
+/// Pure ownership clear for [`MoeCache::invalidate_ext`]: clears every `slot_of` reference and
+/// `owner` entry pointing into the ext band `[ext_n_pool, n_slots_max)`, zeroes their `last_used`
+/// stamps, and rewinds `filled` to the pool boundary so ext slots re-allocate sequentially. Pool
+/// band `[0, ext_n_pool)` keeps its ownership. Returns the cleared `(layer, expert)` pairs so the
+/// caller can repoint directories and refresh device mirrors — the side effects stay out of this
+/// pure path.
+fn clear_ext_ownership(
+    owner: &mut [(u16, u16)],
+    last_used: &mut [u64],
+    slot_of: &mut [[u16; N_EXP]],
+    filled: &mut usize,
+    ext_n_pool: usize,
+    n_slots_max: usize,
+) -> Vec<(usize, usize)> {
+    let mut cleared = Vec::new();
+    for s in ext_n_pool..n_slots_max {
+        let (old_l, old_e) = owner[s];
+        if old_l != NONE {
+            slot_of[old_l as usize][old_e as usize] = NONE;
+            owner[s] = (NONE, NONE);
+            last_used[s] = 0;
+            cleared.push((old_l as usize, old_e as usize));
+        }
+    }
+    *filled = (*filled).min(ext_n_pool);
+    cleared
+}
+
+/// Region descriptor of the slot space walked by [`slot_dst_resolve`] (v2 storage-backend
+/// abstraction): the dedicated pool `[0, ext_n_pool)` plus up to three extension windows (A/B/C)
+/// in one foreign buffer. Generic over the buffer handle type `B` so GPU-free tests can pin the
+/// full `(buf, off, addr)` triple with fake handles.
+struct SlotSpace<B> {
+    pool_buf: B,
+    pool_addr: u64,
+    ext_buf: Option<B>,
+    /// First slot index living in the ext region (the pool boundary).
+    ext_n_pool: usize,
+    slot_bytes: u64,
+    /// Window A device base. Its buffer offset is region-relative (`k * slot_bytes`) — the sole
+    /// attach caller passes `off_a = 0`, so that equals a buffer-absolute offset.
+    a_base: u64,
+    a_n: usize,
+    /// Window B: buffer-relative start `b_off`, device base `b_base`.
+    b_off: u64,
+    b_base: u64,
+    b_n: usize,
+    /// Window C (XT37): buffer-relative start `c_off`, device base `c_base`.
+    c_off: u64,
+    c_base: u64,
+}
+
+/// Resolves a slot's `(buf, off, addr)` through [`SlotSpace`]. Pure so the window arithmetic is
+/// testable without a GPU. Pool and window-A device addresses route through [`slot_addr`] (the
+/// canonical two-region primitive); windows B/C carry their own bases.
+fn slot_dst_resolve<B: Copy>(space: &SlotSpace<B>, slot: u64) -> (B, u64, u64) {
+    // Canonical two-region address: pool and window-A slots share it; B/C compute below.
+    let addr = slot_addr(
+        space.pool_addr,
+        space.a_base,
+        space.ext_n_pool,
+        slot as u16,
+        space.slot_bytes,
+    );
+    if (slot as usize) < space.ext_n_pool {
+        let off = slot * space.slot_bytes;
+        (space.pool_buf, off, addr)
+    } else {
+        let ext = space.ext_buf.expect("extension slot without attach");
+        let k = slot - space.ext_n_pool as u64;
+        if (k as usize) < space.a_n {
+            let off = k * space.slot_bytes;
+            (ext, off, addr)
+        } else if (k as usize) < space.a_n + space.b_n {
+            let k2 = k - space.a_n as u64;
+            (
+                ext,
+                space.b_off + k2 * space.slot_bytes,
+                space.b_base + k2 * space.slot_bytes,
+            )
+        } else {
+            // XT37 window C: residual region; reached only after pool+A+B fill.
+            let k3 = k - (space.a_n + space.b_n) as u64;
+            (
+                ext,
+                space.c_off + k3 * space.slot_bytes,
+                space.c_base + k3 * space.slot_bytes,
+            )
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MoeCacheStats {
     pub hits: u64,
@@ -267,6 +376,10 @@ pub struct MoeCache {
     /// (the prefill scratch) instead of `pool`; `None` = no extension.
     ext_buf: Option<vk::Buffer>,
     ext_base: u64,
+    /// Buffer-relative offset of the ext region's byte 0 (miss DMA via `Recorder::copy_raw`);
+    /// set by [`MoeCache::attach`]. The XT29 windowed path keeps it 0 (window A's offset is
+    /// region-relative; B/C carry their own bases).
+    ext_off: u64,
     ext_n_pool: usize,
     /// XT29 v2 window B: the second extension range `[res_end, planes_start)` (dead fam head).
     ext_a_n: usize,
@@ -572,6 +685,7 @@ impl MoeCache {
             owner: vec![(NONE, NONE); n_slots_max],
             ext_buf: None,
             ext_base: 0,
+            ext_off: 0,
             ext_n_pool: n_slots_max,
             ext_a_n: 0,
             ext_b_off: 0,
@@ -1500,48 +1614,83 @@ impl MoeCache {
     }
 
     /// (buffer handle, offset within it, device address) of a slot's first byte. XT29: slots at or
-    /// past `ext_n_pool` live in the borrowed scratch extension instead of `pool`.
+    /// past `ext_n_pool` live in the borrowed scratch extension instead of `pool`. Resolves via
+    /// [`slot_dst_resolve`] against this cache's [`SlotSpace`]; the pool and window-A device
+    /// addresses equal the canonical [`slot_addr`] primitive.
     pub(crate) fn slot_dst(&self, slot: u64) -> (vk::Buffer, u64, u64) {
-        if (slot as usize) < self.ext_n_pool {
-            let off = slot * self.slot_bytes;
-            (self.pool.buf, off, self.pool.addr + off)
-        } else {
-            let k = slot - self.ext_n_pool as u64;
-            let ext = self.ext_buf.expect("extension slot without attach");
-            if (k as usize) < self.ext_a_n {
-                let off = k * self.slot_bytes;
-                (ext, off, self.ext_base + off)
-            } else if (k as usize) < self.ext_a_n + self.ext_b_n {
-                let k2 = k - self.ext_a_n as u64;
-                let off = self.ext_b_off + k2 * self.slot_bytes;
-                (ext, off, self.ext_b_base + k2 * self.slot_bytes)
-            } else {
-                // XT37 window C: residual region; reached only after pool+A+B fill.
-                let k3 = k - (self.ext_a_n + self.ext_b_n) as u64;
-                let off = self.ext_c_off + k3 * self.slot_bytes;
-                (ext, off, self.ext_c_base + k3 * self.slot_bytes)
-            }
-        }
+        slot_dst_resolve(
+            &SlotSpace {
+                pool_buf: self.pool.buf,
+                pool_addr: self.pool.addr,
+                ext_buf: self.ext_buf,
+                ext_n_pool: self.ext_n_pool,
+                slot_bytes: self.slot_bytes,
+                a_base: self.ext_base,
+                a_n: self.ext_a_n,
+                b_off: self.ext_b_off,
+                b_base: self.ext_b_base,
+                b_n: self.ext_b_n,
+                c_off: self.ext_c_off,
+                c_base: self.ext_c_base,
+            },
+            slot,
+        )
     }
 
-    /// XT29 (`MOE_SCRATCH_POOL=1`): extend the slot space over two ranges of a foreign buffer (the
-    /// prefill scratch) — A `[off_a, off_a+bytes_a)` (the leading xn/partials window) and B
-    /// `[off_b, off_b+bytes_b)` (the dead fam head between residual and the planes tail). Window A's
-    /// offset must be slot-aligned (the caller passes 0); window B's start is rounded UP to the next
-    /// slot multiple and its byte count shrinks by the slack (XT33), so neither range can start inside
-    /// a preceding region's tail. The host copies stay authoritative,
-    /// so [`Self::invalidate_extra`] can drop every extension slot wholesale before the buffer is
-    /// clobbered. No-op when already attached or when the two ranges fit fewer than 32 slots. If
-    /// the build-time feasibility check failed (planes stayed in the pool tail), `set_kv_active`
-    /// still shrinks to `n_slots_deep`, which excludes the extension — safe, just silently lossy.
-    /// XT37 (default ON since 2026-12-11; opt out with `MOE_EXT_C=0`): activate window C — the residual region as extension
-    /// slots. Route (a) fill-order safety; hardening route (b) (explicit handoff copy) in
-    /// 7900xt_todo.md XT37 (documented hardening path; adoption verified empirically).
+    /// Extends the slot space into a foreign buffer (e.g. prefill scratch) — the canonical
+    /// single-region form of the v2 storage-backend abstraction. Slots `[0, ext_n_pool)` stay in
+    /// the dedicated pool; the new slots `[ext_n_pool, n_slots)` live in `buf` starting at the
+    /// window at buffer-relative offset `base_off`. Miss DMA resolves destinations through
+    /// `ext_off` (buffer-relative, as [`Recorder::copy_raw`] requires); directory writes use
+    /// `ext_base = buf.addr + base_off` (device address). One-shot: later calls are no-ops, and
+    /// `destroy` does not free the foreign buffer — the caller keeps ownership. `n_extra` is
+    /// saturated so slot ids stay below [`NONE`]; when no room remains nothing attaches.
+    /// Capacity/eligibility checks (does the scratch tail have room? is headroom >=
+    /// `MIN_POOL_SLOTS` x slot_bytes?) are the caller's job — this module carries no ctx/card
+    /// gates. It does not grow the XT72 device-check mirrors (`dev_last_used` / `dev_owner`); a
+    /// caller running under [`device_check`] must use [`Self::attach_windows`] or extend those
+    /// mirrors itself. Attach runs at load time, where `n_slots == n_slots_max`.
+    pub fn attach(&mut self, buf: &Buffer, base_off: u64, n_extra: usize) {
+        if self.ext_buf.is_some() {
+            return;
+        }
+        // Saturation (PR shape): slot ids are u16 and NONE means "absent", so the extended space
+        // must stay below NONE.
+        let extra = ext_attach_extra(self.n_slots, n_extra);
+        if extra == 0 {
+            return;
+        }
+        self.ext_n_pool = self.n_slots;
+        self.owner.resize(self.n_slots + extra, (NONE, NONE));
+        self.last_used.resize(self.n_slots + extra, 0);
+        self.ext_a_n = extra;
+        self.ext_buf = Some(buf.buf);
+        self.ext_base = buf.addr + base_off;
+        self.ext_off = base_off;
+        self.n_slots_max += extra;
+        self.n_slots += extra;
+    }
+
     fn ext_c_on() -> bool {
         !std::env::var("MOE_EXT_C").is_ok_and(|x| x == "0")
     }
 
-    pub(crate) fn attach(
+    /// XT29 (`MOE_SCRATCH_POOL=1`): windowed form of [`MoeCache::attach`] — extend the slot space
+    /// over two ranges of a foreign buffer (the prefill scratch) — A `[off_a, off_a+bytes_a)` (the
+    /// leading xn/partials window) and B `[off_b, off_b+bytes_b)` (the dead fam head between
+    /// residual and the planes tail). Window A's offset must be slot-aligned (the caller passes 0);
+    /// window B's start is rounded UP to the next slot multiple and its byte count shrinks by the
+    /// slack (XT33), so neither range can start inside a preceding region's tail. The host copies
+    /// stay authoritative, so [`Self::invalidate_ext`] can drop every extension slot wholesale
+    /// before the buffer is clobbered. No-op when already attached or when the two ranges fit
+    /// fewer than 32 slots. If the build-time feasibility check failed (planes stayed in the pool
+    /// tail), `set_kv_active` still shrinks to `n_slots_deep`, which excludes the extension — safe,
+    /// just silently lossy.
+    /// XT37 (default ON since 2026-12-11; opt out with `MOE_EXT_C=0`): activate window C — the
+    /// residual region as extension slots. Route (a) fill-order safety; hardening route (b)
+    /// (explicit handoff copy) in 7900xt_todo.md XT37 (documented hardening path; adoption verified
+    /// empirically).
+    pub(crate) fn attach_windows(
         &mut self,
         gpu: &Gpu,
         buf: &Buffer,
@@ -1572,7 +1721,7 @@ impl MoeCache {
         // XT37 (default ON): window C = the residual region itself, `[off_a+bytes_a, off_b)`
         // — the gap between A and B. Dead during decode after the round-1 `HSrc::Chunk`
         // handoff, while C indices are only reached after pool+A+B fill (sequential allocator):
-        // route (a) fill-order safety. `invalidate_extra` covers C for free.
+        // route (a) fill-order safety. `invalidate_ext` covers C for free.
         let off_c = off_a + bytes_a;
         let nc = if Self::ext_c_on() {
             (off_b.saturating_sub(off_c) / self.slot_bytes) as usize
@@ -1657,34 +1806,37 @@ impl MoeCache {
     /// XT29: drop every cached expert that lives in the scratch extension — the buffer is about to
     /// be clobbered by prefill compute or the vision tower. Host copies stay authoritative, so the
     /// experts are simply re-DMA'd on their next miss; `filled` rewinds to the pool boundary so the
-    /// extension refills before any main-pool victim is picked.
-    pub(crate) fn invalidate_extra(&mut self) {
+    /// extension refills before any main-pool victim is picked. Canonical v2 name (was
+    /// `invalidate_extra`); the ownership clear itself lives in [`clear_ext_ownership`], the
+    /// directory repoint-to-host and device-mirror updates stay here.
+    pub(crate) fn invalidate_ext(&mut self) {
         crate::moe_dynamic_pin::note_band_invalidation();
         if self.ext_buf.is_none() {
             return;
         }
-        for s in self.ext_n_pool..self.n_slots_max {
-            let (old_l, old_e) = self.owner[s];
-            if old_l != NONE {
-                self.slot_of[old_l as usize][old_e as usize] = NONE;
-                self.map_set(old_l as usize, old_e as usize, 0);
-                let old_cl = self.layers[old_l as usize].as_mut().unwrap();
-                let oe = old_e as u64;
-                Self::write_expert_ptrs(
-                    old_cl,
-                    old_e as usize,
-                    [
-                        old_cl.host_addr[0] + oe * old_cl.stride[0],
-                        old_cl.host_addr[1] + oe * old_cl.stride[1],
-                        old_cl.host_addr[2] + oe * old_cl.stride[2],
-                    ],
-                );
-                self.owner[s] = (NONE, NONE);
-                self.owner_dirty = true;
-                self.last_used[s] = 0;
-            }
+        let cleared = clear_ext_ownership(
+            &mut self.owner,
+            &mut self.last_used,
+            &mut self.slot_of,
+            &mut self.filled,
+            self.ext_n_pool,
+            self.n_slots_max,
+        );
+        for (l, e) in cleared {
+            self.map_set(l, e, 0);
+            let old_cl = self.layers[l].as_mut().unwrap();
+            let oe = e as u64;
+            Self::write_expert_ptrs(
+                old_cl,
+                e,
+                [
+                    old_cl.host_addr[0] + oe * old_cl.stride[0],
+                    old_cl.host_addr[1] + oe * old_cl.stride[1],
+                    old_cl.host_addr[2] + oe * old_cl.stride[2],
+                ],
+            );
+            self.owner_dirty = true;
         }
-        self.filled = self.filled.min(self.ext_n_pool);
     }
 
     /// Removes and returns the missed `(layer, expert)` IDs accumulated since the last call
@@ -1698,7 +1850,7 @@ impl MoeCache {
     }
 
     /// First slot index living in the scratch extension (main-pool boundary);
-    /// permanent pins must stay below it (`invalidate_extra` never touches them).
+    /// permanent pins must stay below it (`invalidate_ext` never touches them).
     pub(crate) fn ext_pool_boundary(&self) -> u16 {
         self.ext_n_pool.min(u16::MAX as usize) as u16
     }
@@ -1982,5 +2134,152 @@ mod tests {
         assert_eq!(parse_ring_depth(Some("auto")), None);
         assert_eq!(parse_ring_depth(Some("3")), None);
         assert_eq!(parse_ring_depth(None), None);
+    }
+
+    #[test]
+    fn slot_addr_resolves_pool_and_ext_regions() {
+        // ext_n_pool = 4: slots 0..3 in the pool, 4+ in the ext region.
+        let pool_addr = 0x1000u64;
+        let ext_base = 0x9000u64;
+        let sb = 256u64;
+        assert_eq!(slot_addr(pool_addr, ext_base, 4, 3, sb), pool_addr + 3 * sb);
+        assert_eq!(slot_addr(pool_addr, ext_base, 4, 4, sb), ext_base);
+        assert_eq!(slot_addr(pool_addr, ext_base, 4, 5, sb), ext_base + sb);
+    }
+
+    #[test]
+    fn slot_addr_without_attach_resolves_everything_to_pool() {
+        // Default geometry: ext_n_pool == n_slots, so every slot id takes the pool branch.
+        let pool_addr = 0x2000u64;
+        let n_slots = 96usize;
+        for slot in 0..n_slots as u16 {
+            assert_eq!(
+                slot_addr(pool_addr, 0, n_slots, slot, 512),
+                pool_addr + slot as u64 * 512
+            );
+        }
+    }
+
+    #[test]
+    fn slot_dst_pool_only_resolves_everything_to_pool() {
+        // Golden pin (default, no attach): every slot resolves to the pool — the same
+        // (buf, off, addr) triple the pre-v2 inline branching produced.
+        const POOL_BUF: u64 = 0xA1;
+        const POOL_ADDR: u64 = 0x1_0000;
+        const SB: u64 = 512;
+        let n_slots = 6usize;
+        let space = SlotSpace {
+            pool_buf: POOL_BUF,
+            pool_addr: POOL_ADDR,
+            ext_buf: None,
+            ext_n_pool: n_slots,
+            slot_bytes: SB,
+            a_base: 0,
+            a_n: 0,
+            b_off: 0,
+            b_base: 0,
+            b_n: 0,
+            c_off: 0,
+            c_base: 0,
+        };
+        for slot in 0..n_slots as u64 {
+            assert_eq!(
+                slot_dst_resolve(&space, slot),
+                (POOL_BUF, slot * SB, POOL_ADDR + slot * SB)
+            );
+        }
+    }
+
+    #[test]
+    fn slot_dst_windows_a_b_c_golden_triples() {
+        // Golden pins derived from the pre-v2 inline arithmetic: 10 pool slots at 0x1_0000;
+        // window A = 4 slots at ext base 0x9_0000 (off_a = 0, so its region-relative offset
+        // equals a buffer-absolute one); window B = 2 slots at buffer offset 2560; window C =
+        // 1 slot at buffer offset 2048.
+        const POOL_BUF: u64 = 0xA1;
+        const EXT_BUF: u64 = 0xB2;
+        const POOL_ADDR: u64 = 0x1_0000;
+        const EXT_BASE: u64 = 0x9_0000;
+        const SB: u64 = 512;
+        let space = SlotSpace {
+            pool_buf: POOL_BUF,
+            pool_addr: POOL_ADDR,
+            ext_buf: Some(EXT_BUF),
+            ext_n_pool: 10,
+            slot_bytes: SB,
+            a_base: EXT_BASE,
+            a_n: 4,
+            b_off: 2560,
+            b_base: EXT_BASE + 2560,
+            b_n: 2,
+            c_off: 2048,
+            c_base: EXT_BASE + 2048,
+        };
+        // Pool: slot 9 (the last pool slot).
+        assert_eq!(
+            slot_dst_resolve(&space, 9),
+            (POOL_BUF, 9 * SB, POOL_ADDR + 9 * SB)
+        );
+        // Window A: k = slot - ext_n_pool; off is region-relative, addr = a_base + k * sb.
+        assert_eq!(slot_dst_resolve(&space, 10), (EXT_BUF, 0, EXT_BASE));
+        assert_eq!(
+            slot_dst_resolve(&space, 13),
+            (EXT_BUF, 3 * SB, EXT_BASE + 3 * SB)
+        );
+        // Window B: k2 = k - a_n; off = b_off + k2 * sb.
+        assert_eq!(
+            slot_dst_resolve(&space, 14),
+            (EXT_BUF, 2560, EXT_BASE + 2560)
+        );
+        assert_eq!(
+            slot_dst_resolve(&space, 15),
+            (EXT_BUF, 2560 + SB, EXT_BASE + 2560 + SB)
+        );
+        // Window C: k3 = k - (a_n + b_n); off = c_off + k3 * sb.
+        assert_eq!(
+            slot_dst_resolve(&space, 16),
+            (EXT_BUF, 2048, EXT_BASE + 2048)
+        );
+        // Agreement: pool and window-A device addresses equal the canonical slot_addr.
+        for slot in [9u64, 10, 11, 12, 13] {
+            assert_eq!(
+                slot_dst_resolve(&space, slot).2,
+                slot_addr(POOL_ADDR, EXT_BASE, 10, slot as u16, SB)
+            );
+        }
+    }
+
+    #[test]
+    fn ext_attach_extra_saturates_below_none() {
+        assert_eq!(ext_attach_extra(8, 5), 5);
+        // Slot ids must stay below NONE (u16::MAX): only room for 2 more.
+        assert_eq!(ext_attach_extra(NONE as usize - 2, 10), 2);
+        assert_eq!(ext_attach_extra(NONE as usize, 1), 0);
+        // Beyond the space: saturating_sub guards against underflow.
+        assert_eq!(ext_attach_extra(NONE as usize + 1, 4), 0);
+    }
+
+    #[test]
+    fn clear_ext_ownership_clears_only_ext_band() {
+        // Golden pin for MoeCache::invalidate_ext's pure core: pool-band ownership survives,
+        // ext-band ownership clears, filled rewinds to the pool boundary.
+        let mut slot_of = vec![[NONE; N_EXP]; 8];
+        slot_of[3][7] = 2; // pool slot (owner below) — must survive
+        slot_of[5][9] = 10; // ext slot (owner below) — cleared via its owner entry
+        let mut owner = vec![(NONE, NONE); 12];
+        owner[2] = (3, 7); // pool band — survives
+        owner[6] = (5, 9); // ext band (ext_n_pool = 4) — cleared
+        let mut last_used = vec![0u64; 12];
+        last_used[6] = 42;
+        let mut filled = 12usize;
+        let cleared =
+            clear_ext_ownership(&mut owner, &mut last_used, &mut slot_of, &mut filled, 4, 12);
+        assert_eq!(cleared, vec![(5, 9)]);
+        assert_eq!(slot_of[3][7], 2);
+        assert_eq!(slot_of[5][9], NONE);
+        assert_eq!(owner[2], (3, 7));
+        assert_eq!(owner[6], (NONE, NONE));
+        assert_eq!(last_used[6], 0);
+        assert_eq!(filled, 4); // rewound to the pool boundary
     }
 }
