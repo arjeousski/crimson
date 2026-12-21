@@ -9,18 +9,18 @@
 
 ## Performance — RX 7900 XT (20 GiB)
 
-RX 7900 XT · text only · serving config (`--ctx 262144 --kv q8 --spec 2 --park-budget 10` + the serving env) · medians over repeats · binary `3e152e71`, 2026-12-18 · [protocol](bench/PROTOCOL.md) · raw measurement records on the `dev-records` branch
+RX 7900 XT · text only · serving config (`--ctx 262144 --kv q8 --spec 2 --park-budget 15` + the serving env) · medians over repeats · binary `4f810270`, 2026-12-20 · [protocol](bench/PROTOCOL.md) · raw measurement records on the `dev-records` branch
 
 | Workload | Cold prefill¹ | Cold decode¹ | Cold first token¹ | Warm resend² | Warm decode² | Misses cold→warm² |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| short (1,923) | 3,202 tok/s | 216.1 tok/s | 0.62 s | 45 ms | 216.0 tok/s | 156 → 21 |
-| long40k (~42K) | 2,902 tok/s | 225.4 tok/s | 14.6 s | 47 ms | 229.6 tok/s | 278 → 40 |
-| long80k (65,291) | 2,908 tok/s | 220.0 tok/s | 22.5 s | 48 ms | 219.9 tok/s | 277 → 31 |
-| long128k (127,998) | 2,790 tok/s | 230.6 tok/s | 45.9 s | 49 ms | 220.8 tok/s | 246 → 22 |
-| long250k (249,978) | 2,617 tok/s | 211.3 tok/s | 95.6 s | 25.7 s³ | 206.2 tok/s | 218 → 111 |
+| short (1,923) | 3,482 tok/s | 204.4 tok/s | 0.57 s | 21 ms | 204.9 tok/s | 153 → 22 |
+| long40k (~42K) | 3,006 tok/s | 225.8 tok/s | 14.1 s | 20 ms | 220.2 tok/s | 292 → 45 |
+| long80k (65,291) | 2,992 tok/s | 208.4 tok/s | 21.8 s | 21 ms | 207.3 tok/s | 279 → 35 |
+| long128k (127,998) | 2,859 tok/s | 221.3 tok/s | 44.8 s | 21 ms | 215.8 tok/s | 248 → 26 |
+| long250k (249,978) | 2,664 tok/s | 196.3 tok/s | 93.8 s | 25.2 s³ | 200.4 tok/s | 227 → 116 |
 
 ¹ Current stack at the serving config — full methodology, the older December-12 bench-endpoint table and the per-feature breakdowns: [7900xt.md](7900xt.md) → Benchmark detail.
-² Warm = same-run resend; at ≤128K it hits the full prefix. Warm-resend first-token latency is box/session-state dependent — ~45–49 ms in this run; the 19–21 ms measured 2026-12-14 (same binary + serving config) has not reproduced since and is not a code or config change. ³ 250K warm resends are bimodal in this harness (interleaved eviction); back-to-back resends hit the full prefix at every depth.
+² Warm = same-run resend; at ≤128K it hits the full prefix. Warm-resend first-token latency is box/session-state dependent — ~20–21 ms in this run; a slower ~45–49 ms state was seen on 2026-12-18. Neither is a code or config change. ³ 250K warm resends are bimodal in this harness (interleaved eviction); back-to-back resends hit the full prefix at every depth.
 
 Sparse decode — opt-in `engine/xtx-sparse` build + `SPARSE_ALLOW_XT=1`, adopted live — measures a small positive on this card (+1–4 % decode at short/mid depths, −1 % at 250K, text-identical); breakdown in [7900xt.md](7900xt.md).
 
@@ -28,7 +28,7 @@ Sparse decode — opt-in `engine/xtx-sparse` build + `SPARSE_ALLOW_XT=1`, adopte
 
 The numbers above come from this fork's serving configuration — the same one the engine box runs
 (every knob explained in [7900xt.md](7900xt.md) → Knobs; the box adds `--mmproj`,
-`--host-cache-budget 12` and a `--round-log` path on top):
+`--host-cache-budget 17` and a `--round-log` path on top):
 
 ```sh
 cargo build --release --locked -p server --features engine/xtx-sparse
@@ -36,7 +36,7 @@ cargo build --release --locked -p server --features engine/xtx-sparse
 PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1 MOE_SCRATCH_POOL=1 MOE_RING_KEEP=1 CKPT_EVERY=4096 \
   SPARSE_ALLOW_XT=1 AMD_ENGINE_DEVICE_KEEP_MIB=64 MOE_STATIC_PIN=1 MOE_DEVICE_CHECK=1 \
   MOE_PIN_EXT=2 MOE_DYNAMIC_PIN=1 MOE_PARK_HAND_MIN=131072 MOE_PARK_VICTIM_RETRY=1 \
-  target/release/crimson-server --ctx 262144 --kv q8 --spec 2 --park-budget 10 --kv-hot 65536
+  target/release/crimson-server --ctx 262144 --kv q8 --spec 2 --park-budget 15 --kv-hot 65536
 ```
 
 `MOE_SEM_FINE` / `MOE_EXT_C` are default-ON and stay unset.
