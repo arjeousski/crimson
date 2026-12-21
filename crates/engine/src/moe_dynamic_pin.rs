@@ -143,7 +143,7 @@ pub(crate) fn repin(mc: &mut MoeCache, gpu: &Gpu) {
     let mut per_layer: Vec<(usize, usize)> = Vec::new();
     let filled0 = mc.filled; // rollback baseline for the placement DMA (review R1-5)
     let mut placed: Vec<(u16, u16, u16)> = Vec::new(); // (slot, layer, expert) registered this pass
-    'layers: for (ext_idx, &(il, tbl)) in EXT_TABLE.iter().enumerate() {
+    'layers: for &(il, tbl) in EXT_TABLE.iter() {
         let Some(pos) = mc.spilled.iter().position(|&x| x == il) else {
             continue; // layer not spilled under this geometry
         };
@@ -159,15 +159,9 @@ pub(crate) fn repin(mc: &mut MoeCache, gpu: &Gpu) {
         // Selection reads the host freq mirror as-is (refreshed by decode-time misses / sync_map);
         // already-registered experts (base TABLE pins, static extras) are ineligible.
         let eligible: Vec<bool> = (0..N_EXP).map(|e| mc.slot_of[il][e] == NONE).collect();
-        // XT78 v3 selection options (both default-off): K budget override, and optional
-        // MOE_PIN_HIST_N ranking over the pre-seed snapshot ring; unset = live freq as before.
-        let k =
-            crate::moe_pin_select::budget_for(crate::moe_pin_select::config(), ext_idx, tbl.len());
         let prior = ext_prior_row(il);
-        let picks = match crate::moe_pin_select::snapshot_and_aggregate(ext_idx, &mc.freq[il]) {
-            Some(agg) => crate::moe_pin_select::select_top_k_agg(&agg, &eligible, &prior, k),
-            None => select_top_k(&mc.freq[il], &eligible, &prior, k),
-        };
+        let k = tbl.len();
+        let picks = select_top_k(&mc.freq[il], &eligible, &prior, k);
         let mut n_pins = 0usize;
         for &e in &picks {
             if mc.filled >= mc.n_slots {

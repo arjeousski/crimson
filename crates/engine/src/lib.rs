@@ -22,7 +22,6 @@ pub mod matvec;
 pub mod moe;
 pub mod moe_cache;
 pub(crate) mod moe_dynamic_pin;
-pub(crate) mod moe_pin_select;
 pub(crate) mod moe_static_pin;
 mod pending;
 pub mod ple;
