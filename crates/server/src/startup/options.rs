@@ -157,6 +157,13 @@ impl Flags<'_> {
                 .unwrap_or_else(|| die("--park-budget: GiB, 1 to 1024".into()))
                 << 30;
         }
+        if let Some(n) = self.arg("--park-ckpt-keep") {
+            opt.park_ckpt_keep = n
+                .parse()
+                .ok()
+                .filter(|n| (1..=64).contains(n))
+                .unwrap_or_else(|| die("--park-ckpt-keep: a number from 1 to 64".into()));
+        }
     }
     pub fn resources(&self, opt: &mut Options) -> u64 {
         self.parking(opt);
@@ -310,5 +317,15 @@ mod tests {
         Flags(&args).parking(&mut opt);
         assert_eq!(opt.park, test);
         assert_eq!(Options::serving().park, original);
+    }
+
+    #[test]
+    fn park_ckpt_keep_override_is_local() {
+        let mut opt = Options::serving();
+        assert_eq!(opt.park_ckpt_keep, 8);
+        let args = ["--park-ckpt-keep".into(), "12".into()];
+        Flags(&args).parking(&mut opt);
+        assert_eq!(opt.park_ckpt_keep, 12);
+        assert_eq!(Options::serving().park_ckpt_keep, 8);
     }
 }

@@ -26,8 +26,6 @@ pub(super) struct Tier {
     m: u32,
     lo: u32,
     hi: u32,
-    // A copied park was restored straight into the ring. Delay rebuilding
-    // its host history until a submission can actually read or evict it.
     from_ring: bool,
 }
 
@@ -38,12 +36,6 @@ type Cells = Option<(u32, u32)>;
 /// see the writes of the entire padded chunk. Decode uses the fixed shader lookahead.
 pub(super) fn ring_end(pos: u32, n: u32) -> u32 {
     pos + n.max(HOT_AHEAD)
-}
-
-// A rejected speculative column is still a write. After wrap even the
-// first cell can differ, so the entire returned payload needs refreshing.
-fn retained_prefix(prefix: u32, hot: u32, pos: u32, n: u32) -> u32 {
-    if pos + n > hot { 0 } else { prefix.min(pos) }
 }
 
 impl Tier {
@@ -88,10 +80,16 @@ impl Tier {
             (pos / GRAIN * GRAIN).max(t)
         };
         let mut mirror = None;
-        if grain > self.m.max(self.lo) {
-            mirror = Some((self.m.max(self.lo), grain));
+        let from = self.m.max(self.lo);
+        if grain > from {
+            // Cap one submission's mirror copy (post-restore host rebuild is
+            // spread over following submissions instead of one burst).
+            let to = grain.min(from + MIRROR_CAP);
+            mirror = Some((from, to));
+            self.m = to;
+        } else {
+            self.m = grain;
         }
-        self.m = grain;
         self.hi = pos + n;
         self.lo = self.lo.max(self.hi.saturating_sub(hot));
         (refill, mirror)
@@ -124,27 +122,24 @@ impl Tier {
     fn restored_ring(len: u32) -> Tier {
         Tier {
             hi: len,
-            from_ring: true,
             ..Tier::default()
         }
     }
 
     /// The host blocks went away with a parked sequence: the new ones hold nothing, the ring is as
-    /// it was. The sequence cannot go on from here (its cold cells are gone) until [`Tier::prefix`].
+    /// it was. The sequence cannot go on from here (its cold cells are gone) until the next
+    /// submission refills the ring from host memory ([`Tier::before`]).
     fn handed(&mut self) {
         self.m = 0;
-    }
-
-    /// Host memory was given the sequence's cells below `len` again, and the sequence is cut back
-    /// to `len` or below.
-    fn prefix(&mut self, len: u32) {
-        self.m = len;
     }
 }
 
 pub(super) const TRUNK: usize = 0;
 pub(super) const MTP: usize = 1;
 const GRAIN: u32 = 1024;
+/// Max cells one `before` mirror copy moves ring → host (bounds the
+/// post-restore mirror burst; the watermark advances only to what's copied).
+const MIRROR_CAP: u32 = 8192;
 
 impl<'g> Decoder<'g> {
     /// Cells per K/V plane on the card: the ring of a tiered cache, `None` when every cell is there.
@@ -162,6 +157,7 @@ impl<'g> Decoder<'g> {
             host: 0,
             slots: self.kv_slots,
             slot: 0,
+            slot_planes: 0,
         }
     }
 
@@ -219,6 +215,7 @@ impl<'g> Decoder<'g> {
             "ring",
             to,
             |r| {
+                r.cat = gpu::DmaCat::Kv; // XT39 ledger
                 let mut bytes = 0;
                 for i in group {
                     let (card, host) = (&caches[i], &hosts[i]);
@@ -246,7 +243,6 @@ impl<'g> Decoder<'g> {
         if self.kv_hot == self.ctx {
             return Ok(());
         }
-        self.packed_prefix = retained_prefix(self.packed_prefix, self.kv_hot, pos, n);
         let t0 = super::trace::mono();
         // TODO T3: the plain kernels while they are the same bits; a change of form drops the recordings
         let a = &mut self.k.attn;
@@ -266,6 +262,14 @@ impl<'g> Decoder<'g> {
                 let f = format!("pos={pos} n={n} group={which} to={to}");
                 super::trace::emit("flip", t0, &f, s * 1e3);
             }
+        }
+        if let Some(mc) = self.moe_cache.as_mut()
+            && mc.kv_active() != !shallow
+        {
+            mc.set_kv_active(!shallow);
+        }
+        if crate::moe_cache::unify_arena() {
+            eprintln!("TIER_BEFORE pos={pos} n={n} shallow={shallow}");
         }
         if self.kv_slots != 0 {
             // A slot holds a block of the sequence it was filled on. Blocks get slots only when they are
@@ -354,7 +358,6 @@ impl<'g> Decoder<'g> {
     /// Host memory was given the cells below `len` of another sequence ([`Decoder::unpark`]): the
     /// rings hold nothing of it.
     pub(super) fn tier_replaced(&mut self, len: u32) {
-        self.packed_prefix = 0;
         // the slots hold blocks of the sequence that was replaced: the next submission empties the maps
         self.slot_top = [u32::MAX; 2];
         self.tier = [Tier::replaced(len); 2];
@@ -365,8 +368,23 @@ impl<'g> Decoder<'g> {
         len <= self.kv_hot && Tier::covers(&self.tier, len)
     }
 
+    /// Cells `[0, covered)` whose bytes are resident and current on the
+    /// device side a paged restore writes to: mirror watermark `m` per
+    /// group for host planes, ring coverage (`lo == 0`, up to `hi`) for the
+    /// ring. Used by the resident-prefix skip in `restore_pages`.
+    pub(super) fn resident_covered(&self, to_host: bool) -> u32 {
+        if to_host {
+            self.tier.iter().map(|t| t.m).min().unwrap_or(0)
+        } else {
+            self.tier
+                .iter()
+                .map(|t| if t.lo == 0 { t.hi } else { 0 })
+                .min()
+                .unwrap_or(0)
+        }
+    }
+
     pub(super) fn tier_restored_ring(&mut self, len: u32) {
-        self.packed_prefix = 0;
         assert!(len <= self.kv_hot);
         self.slot_top = [u32::MAX; 2];
         self.tier = [Tier::restored_ring(len); 2];
@@ -377,14 +395,6 @@ impl<'g> Decoder<'g> {
     pub(super) fn tier_handed(&mut self) {
         for t in &mut self.tier {
             t.handed();
-        }
-    }
-
-    /// The host blocks were given the cells below `len` of the sequence that was handed over
-    /// ([`Decoder::restore_from`]), which is cut back to `len`.
-    pub(super) fn tier_prefix(&mut self, len: u32) {
-        for t in &mut self.tier {
-            t.prefix(len);
         }
     }
 }

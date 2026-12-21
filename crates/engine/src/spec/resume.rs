@@ -43,7 +43,9 @@ pub(super) fn resume(
     // arithmetic that produced each candidate's checkpoints.
     let limit = |n, m: &session::Marks| cold.map_or(n, |c| c.limit(n, &m.chunks));
     let usable = limit(same, &sess.marks);
-    let r_live = if sess.spec != spec {
+    // `mut`: the lazy-park guard below cold-starts the request (r_live = 0) when
+    // a resident entry's deferred copy-out is refused and the entry dropped.
+    let mut r_live = if sess.spec != spec {
         0
     } else if sess.fed > 0 && sess.fed <= usable {
         sess.fed
@@ -126,6 +128,52 @@ pub(super) fn resume(
         let keep = best.map(|(_, used)| used);
         sess.park_current(dec, st, park, keep, stays, Some(r_live))?;
     }
+    // Lazy park: this request is about to write the decoder's planes for its own
+    // session. Any resident entry must be copied out first (invariant 1) — unless
+    // it is the entry this request resumes in place at its full length, which
+    // then takes the no-copy fast path below and leaves the shelf.
+    let keeping = best.as_ref().and_then(|&(r, used)| {
+        let s = sess.shelf.iter().find(|s| s.used == used)?;
+        (!stays && s.p.resident() && r == s.p.len() as usize).then_some(used)
+    });
+    if sess.shelf.iter().any(|s| s.p.resident()) {
+        const MAX_COPY_OUT_RETRIES: usize = 64;
+        let mut retries = 0usize;
+        while let Some(i) = sess
+            .shelf
+            .iter()
+            .position(|s| s.p.resident() && Some(s.used) != keeping)
+        {
+            // The entry this request resumes from (`best`) must never be dropped
+            // here — the match below would not find it. Its copy-out refusal
+            // propagates instead (a fresh failure mode; today's analogous case
+            // cannot fail). Other residents may be dropped: the sequence is lost
+            // exactly as a refused park loses it, and this request cold-starts.
+            let is_best = best.as_ref().is_some_and(|&(_, u)| u == sess.shelf[i].used);
+            match sess.copy_out_resident_entry(dec, i) {
+                Ok(()) => {}
+                Err(gpu::Error::OutOfBudget { need, free, .. }) if !is_best => {
+                    if session::victim_retry_on() && retries < MAX_COPY_OUT_RETRIES {
+                        retries += 1;
+                        // Protect `best` (not just a resident `keeping`), else
+                        // free_victims can trim/evict the entry restored below.
+                        let protect = best.map(|(_, u)| u).or(keeping);
+                        let freed =
+                            sess.free_victims(dec, st, need.saturating_sub(free), protect);
+                        if freed > 0 {
+                            continue;
+                        }
+                    }
+                    eprintln!("shelf: lazy copy-out refused; dropping resident entry");
+                    let s = sess.shelf.remove(i);
+                    dec.unpark_drop(s.p);
+                    r_live = 0;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
     // a parked sequence that comes back at its end goes on as if it had never left
     let mut back = None;
     let (same, r_live) = match best {
@@ -157,7 +205,15 @@ pub(super) fn resume(
             } else {
                 let s = sess.shelf.remove(i);
                 back = (resume == s.seq.len()).then_some((resume as u32, s.end_win, s.end_new));
-                dec.unpark_prefix(s.p, resume as u32)?;
+                if s.p.resident() && resume == s.p.len() as usize {
+                    // Lazy-park fast path: the planes provably still hold this
+                    // sequence's cells (invariant 1 — the guard above copies out
+                    // every other resident, and nothing wrote the planes for
+                    // another session since the park): no page copy at all.
+                    dec.unpark_resident(s.p, resume as u32)?;
+                } else {
+                    dec.unpark_prefix(s.p, resume as u32)?;
+                }
                 sess.marks = s.marks;
             }
             st.unparked = true;

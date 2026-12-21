@@ -166,15 +166,36 @@ fn main() {
     };
 
     let g = Gpu::new().unwrap();
-    let (dw, _) = load(&g, &w.model, 1 << 30).unwrap();
-    let mut dec = Decoder::with_kv(
+    // XT3/XT58: sizing from the shared budgeting module so the pool sizes like serving's.
+    // `hot` follows serving: the KV_HOT env default, else a 65536 ring above 65536 and ctx below it.
+    let kv_q8 = true;
+    let hot = if std::env::var_os("KV_HOT").is_some() {
+        engine::attn::kv_hot(ctx, kv_q8)
+    } else if ctx > 65536 {
+        65536
+    } else {
+        ctx
+    };
+    // XT58: the shared budgeting module replaces the hand-mirrored formula (XT3).
+    let dyn_reserve = engine::budget::Budgets::compute(
+        ctx,
+        hot,
+        kv_q8,
+        Decoder::prefill_plan_bytes(ctx),
+        1, // single-seat profile (Decoder::with_tier)
+        engine::budget::moe_target_mib(),
+    )
+    .total();
+    let (dw, _) = load(&g, &w.model, dyn_reserve).unwrap();
+    let mut dec = Decoder::with_tier(
         &g,
         &dw,
         ctx,
         w.cfg.rms_eps,
         w.cfg.rope_freq_base as f32,
         false,
-        true,
+        kv_q8,
+        hot,
     )
     .unwrap();
     let sp = tok.special_ids();
@@ -335,7 +356,8 @@ fn main() {
             for _ in 0..warmup {
                 round(&mut dec, &mut pos, cols);
             }
-            // 1. untimed wall
+            // 1. untimed wall — phase timers ON: attributes the first-touch cold excess
+            dec.set_phases(true);
             let mut wall: [Vec<f64>; 4] = Default::default();
             for _ in 0..rounds {
                 let (t, _, _) = round(&mut dec, &mut pos, cols);
@@ -344,6 +366,16 @@ fn main() {
                 }
             }
             let wall = wall.map(median);
+            let (c_tier, c_ensure, c_runs) = dec.phase_us();
+            println!(
+                "  first-pass phases per round: tier {:.0} + ensure {:.0} ({} calls) + runs {:.0} ({} calls)",
+                c_tier.iter().sum::<f64>() / rounds as f64,
+                c_ensure.iter().sum::<f64>() / rounds as f64,
+                c_ensure.len(),
+                c_runs.iter().sum::<f64>() / rounds as f64,
+                c_runs.len(),
+            );
+            dec.set_phases(false);
             // 2. GPU spans
             dec.set_span(true).unwrap();
             round(&mut dec, &mut pos, cols);
@@ -378,6 +410,41 @@ fn main() {
             }
             labels.sort_by(|a, b| b.1.total_cmp(&a.1));
             dec.set_timed(false).unwrap();
+            // 3b. host-side phases of the window call: tier_before, expert ensure, chunk runs
+            dec.set_phases(true);
+            let mut ph_wall = Vec::new();
+            for _ in 0..24 {
+                ph_wall.push(round(&mut dec, &mut pos, cols).0[2]);
+            }
+            let (tier, ensure, runs) = dec.phase_us();
+            let m_wall = median(ph_wall);
+            let m_tier = tier.iter().sum::<f64>() / 24.0;
+            let m_ens = ensure.iter().sum::<f64>() / 24.0;
+            let m_run = runs.iter().sum::<f64>() / 24.0;
+            println!(
+                "  host phases per round: window call {:.0} µs = tier {:.0} + ensure {:.0} ({} calls) + runs {:.0} ({} calls) + rest {:.0}",
+                m_wall,
+                m_tier,
+                m_ens,
+                ensure.len(),
+                m_run,
+                runs.len(),
+                m_wall - m_tier - m_ens - m_run,
+            );
+            dec.set_phases(false);
+            // 3c. untimed wall again after the timed passes: first-touch test for the pass gap
+            let mut wall2: [Vec<f64>; 4] = Default::default();
+            for _ in 0..rounds {
+                let (t, _, _) = round(&mut dec, &mut pos, cols);
+                for i in 0..4 {
+                    wall2[i].push(t[i]);
+                }
+            }
+            let wall2 = wall2.map(median);
+            println!(
+                "  untimed repeat: round {:.0} µs, window call {:.0} (first pass: {:.0}, {:.0})",
+                wall2[3], wall2[2], wall[3], wall[2],
+            );
             // 4. distinct experts
             dec.set_expert_log(1).unwrap();
             let mut distinct = [0f64; 40];

@@ -1,0 +1,57 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// XT71 device-side MoE residency check (MOE_DEVICE_CHECK=1): after moe_route writes the
+// selected ids, one workgroup checks each unique id against the on-device slot map
+// (slot+1, 0 = absent) mirrored from MoeCache::slot_of. Misses are appended to the
+// miss buffer for the host DMA path; freq is lazily time-decayed on-device
+// (XT74: effective = freq >> (age/halflife) in step-tick rounds, then +1 —
+// stale-hot experts fall out instead of lingering at peak freq).
+// miss layout: [0]=miss count, [1]=unique count, [2..66)=miss expert ids.
+// XT72 v3: hits stamp dev_last_used (per-slot recency) with word 9 of the step
+// buffer (host mc.tick mirror); the host derives hit counts from the counters and
+// never reads an id list. Lane 0 resets the counts (barrier before use).
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf ids;
+    U32Buf map;
+    U32Buf freq;
+    U32Buf last;
+    U32Buf tick;
+    U32Buf last_used;
+    U32Buf miss;
+    uint layer;
+    uint n;
+    uint halflife;
+} p;
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) {
+        p.miss.v[0] = 0u;
+        p.miss.v[1] = 0u;
+    }
+    barrier();
+    if (lane >= p.n) return;
+    uint e = p.ids.v[lane];
+    bool dup = false;
+    for (uint j = 0u; j < lane; j++) dup = dup || p.ids.v[j] == e;
+    if (dup) return;
+    atomicAdd(p.miss.v[1], 1u); // unique count only (XT72 v3: host reads counts, not ids)
+    // XT74 lazy decay: rebase freq by age in round ticks (word 8 of the step buffer),
+    // then +1 for this touch. halflife == 0 disables decay.
+    uint fi = p.layer * 256u + e;
+    uint now = p.tick.v[8];
+    uint sh = p.halflife == 0u ? 0u : (now - p.last.v[fi]) / p.halflife;
+    uint eff = 0u;
+    if (sh < 32u) eff = p.freq.v[fi] >> sh;
+    p.freq.v[fi] = eff + 1u;
+    p.last.v[fi] = now;
+    uint slot1 = p.map.v[p.layer * 256u + e];
+    if (slot1 == 0u) {
+        uint idx = atomicAdd(p.miss.v[0], 1u);
+        if (idx < 64u) p.miss.v[2u + idx] = e;
+    } else {
+        // XT72 v3: per-slot recency stamp on device (word 9 = host mc.tick mirror).
+        p.last_used.v[slot1 - 1u] = p.tick.v[9];
+    }
+}

@@ -164,7 +164,7 @@ fn scenario(dec: &mut Decoder, w: &model::Weights, ids: &[u32]) -> Vec<(String, 
         pos += 1;
     }
     dec.checkpoint(pos as u32, None).unwrap();
-    let parked = dec.park(pos as u32).unwrap();
+    let parked = dec.park(pos as u32, &vec![7; pos]).unwrap();
     {
         // another sequence in the same decoder
         let other = &ids[9000..14000];
@@ -194,7 +194,7 @@ fn scenario(dec: &mut Decoder, w: &model::Weights, ids: &[u32]) -> Vec<(String, 
     let at_p1 = at_p1.unwrap().1;
     pos += 1;
     dec.checkpoint(pos as u32, None).unwrap();
-    let parked = dec.park(pos as u32).unwrap();
+    let parked = dec.park(pos as u32, &vec![7; pos]).unwrap();
     assert_eq!(
         parked.handed(),
         dec.kv_hot().is_some_and(|h| pos as u32 > h)
@@ -914,7 +914,7 @@ fn handed_depth() {
     assert_eq!(again, want);
     for round in ["new host blocks", "the spare host blocks"] {
         let t = std::time::Instant::now();
-        let parked = dec.park(depth as u32).unwrap();
+        let parked = dec.park(depth as u32, &vec![7; depth as usize]).unwrap();
         let t_park = ms(t);
         assert!(parked.handed());
         let held = (parked.bytes() >> 20, parked.host_bytes() >> 20, host());

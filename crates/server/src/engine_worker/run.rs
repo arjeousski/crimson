@@ -2,7 +2,6 @@
 //! think block), its stream, its statistics.
 
 mod progress;
-mod report;
 use super::{Options, failure, held::Held, marks::header_marks, request::gen_stats, snapshot};
 use crate::budget::Track;
 use crate::rounds::write_rounds;
@@ -71,6 +70,10 @@ pub(super) struct Run<'w> {
     queue_s: f64,
     image: (usize, f64),
     tier0: engine::decode::trace::Acc,
+    /// XT39/XT30 diagnostics: moe-cache counters and DMA-ledger snapshot at job start.
+    mc_before: Option<engine::moe_cache::MoeCacheStats>,
+    dma0: [(u64, u64); 4],
+    dma_on: bool,
 }
 
 /// How [`Run::start`] went.
@@ -130,7 +133,9 @@ impl<'w> Run<'w> {
         // A cold request takes over the decoder. Older parked conversations
         // still own their host buffers and can be resumed by later requests.
         let (mut cold, mut cold_park) = (None, None);
-        let mut keep = (spec::Config::CKPT_EVERY, spec::Config::CKPT_GEN, shop.park);
+        // XT52 route A (`CKPT_EVERY` env): prompt-checkpoint interval override for
+        // serving (the main yaml sets 4096). The cold branch below zeroes the tuple.
+        let mut keep = (spec::ckpt_every(), spec::Config::CKPT_GEN, shop.park);
         if req.side().is_some() {
             keep = (0, 0, 0);
         } else if !req.cache_prompt {
@@ -203,6 +208,13 @@ impl<'w> Run<'w> {
             queue_s,
             image: (encoded, image_s),
             tier0: shop.dec.tier_acc(),
+            mc_before: shop.dec.moe_cache_stats(),
+            dma0: if gpu::dma_enabled() {
+                gpu::dma_snapshot()
+            } else {
+                [(0, 0); 4]
+            },
+            dma_on: gpu::dma_enabled(),
         });
         match run.begin(shop, &inp.req.prompt, n, beside) {
             Ok(()) => Start::Run(run),
@@ -388,6 +400,170 @@ impl<'w> Run<'w> {
         }
         self.report(shop, g, other.is_some());
         Ok(true)
+    }
+
+    /// Answers the job with `g`'s statistics.
+    pub(in crate::engine_worker) fn report(
+        &mut self,
+        shop: &mut Shop<'w, '_, '_>,
+        mut g: Generated,
+        shared: bool,
+    ) {
+        // SAFETY: `self.inputs` is alive
+        let req = &unsafe { self.inputs.get() }.req;
+        let dec = &mut *shop.dec;
+        // blocks promoted into the slot cache during this request (a failed read leaves it unknown)
+        let promoted = match (dec.kv_hot().is_some(), dec.slot_promotions()) {
+            (true, Ok(p)) => {
+                let d = [0, 1].map(|g| p[g].saturating_sub(shop.promoted_last[g]));
+                shop.promoted_last = p;
+                Some(d)
+            }
+            _ => None,
+        };
+        let (tier, tier0) = (dec.tier_acc(), self.tier0);
+        if let Some(mut cold) = self.cold_park.take() {
+            // The cold reset preceded both stages of generation.
+            std::mem::swap(&mut g.stats.cache_events, &mut cold.cache_events);
+            g.stats.append_cache(&mut cold);
+        }
+        let cm = shop.sess.cache_memory(dec);
+        if req.side().is_none()
+            && let Some(f) = shop.round_log.as_mut()
+        {
+            write_rounds(f, &req.prompt, self.seed, &g, Some(&cm));
+            if let Some(path) = &shop.opt.token_log {
+                crate::rounds::write_tokens(path, req.prompt.len(), self.seed, &g.tokens);
+            }
+        }
+        #[cfg(feature = "transfer-profile")]
+        shop.g.report_transfers("request");
+        let s = &mut g.stats;
+        let session = SessionTimes {
+            h20: self.h20.take(),
+            checkpoint: self.checkpoint.take(),
+            swarm: s.swarm.take(),
+            pair_rounds: s.pair_rounds,
+            sibling_rounds: self.sibling_rounds,
+            prefill_wait_s: s.prefill_wait_s,
+            resume: s.resume.as_str(),
+            ckpt_n: s.ckpts,
+            ckpt_s: s.ckpt_s,
+            flip_n: tier.flips - tier0.flips,
+            flip_s: tier.flip_s - tier0.flip_s,
+            tier_s: tier.tier_s - tier0.tier_s,
+            pre_resume_s: s.pre_resume_s,
+            pre_short_s: s.pre_short_s,
+            pre_join_s: s.pre_join_s,
+            park_refused: s.park_refused,
+            cache_events: std::mem::take(&mut s.cache_events),
+            cache_memory: Some(cm),
+            evicted_n: s.evicted,
+            thinned_n: s.thinned,
+            // the counters are the sequence's: no difference across a switch or beside a second job
+            slot_promotions: promoted.filter(|_| !s.switched && !shared),
+            seq: s.seq,
+            switched: s.switched,
+            switch_s: s.switch_s,
+        };
+        if session.park_refused || s.evicted > 0 {
+            eprintln!(
+                "engine: sessions: the live sequence {}, {} parked released, {} checkpoints thinned",
+                if session.park_refused {
+                    "found no room and is lost"
+                } else {
+                    "was parked"
+                },
+                s.evicted,
+                s.thinned
+            );
+        }
+        // XT80: shelf-growth trace for every cache event (park/evict/restore),
+        // with the accounted shelf totals — compare against rocm-smi GTT to spot
+        // unaccounted host growth.
+        if !session.cache_events.is_empty()
+            && let Some(cm) = session.cache_memory.as_ref()
+        {
+            eprintln!(
+                "engine: sessions: {} cache events, shelf {} B (parked planes {} B, spares {} B), peak {} B, total {} B",
+                session.cache_events.len(),
+                cm.parked_payload_bytes + cm.parked_token_bytes,
+                cm.parked_plane_bytes,
+                cm.buffers.spare_kv_bytes,
+                cm.buffers.peak_bytes,
+                cm.buffers.total_bytes,
+            );
+        }
+        // XT39/XT30 diagnostics (ported from this branch's pre-merge serve loop):
+        // per-request moe_cache delta + DMA ledger buckets.
+        if let (Some(b), Some(a)) = (self.mc_before, dec.moe_cache_stats()) {
+            let d = a.delta(&b);
+            let mut per_layer = String::new();
+            for il in 0..40 {
+                let tot = d.layer_hits[il] + d.layer_misses[il];
+                if tot > 0 {
+                    use std::fmt::Write;
+                    let _ = write!(
+                        per_layer,
+                        " L{}:{:.0}%({}/{})",
+                        il,
+                        100.0 * d.layer_hits[il] as f64 / tot as f64,
+                        d.layer_hits[il],
+                        tot
+                    );
+                }
+            }
+            let slot_tag = if let Some((cur, max, kv_shared, _)) = dec.moe_cache_info() {
+                format!(
+                    " | slots {}/{} ({})",
+                    cur,
+                    max,
+                    if kv_shared { "kv-shared" } else { "shallow" }
+                )
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "moe_cache: hits {} misses {} ({:.1}% hit) | dma {:.1} MiB in {:.2} ms ({} miss runs / {} calls) | lookup {:.2} ms{} |{}",
+                d.hits,
+                d.misses,
+                d.hit_rate() * 100.0,
+                d.dma_bytes as f64 / (1024.0 * 1024.0),
+                d.dma_s * 1000.0,
+                d.miss_runs,
+                d.ensure_calls,
+                d.lookup_s * 1000.0,
+                slot_tag,
+                per_layer,
+            );
+        }
+        if self.dma_on {
+            let dma1 = gpu::dma_snapshot();
+            use std::fmt::Write;
+            let mut parts = String::new();
+            for (i, n) in ["kv", "prefill", "moe", "other"].iter().enumerate() {
+                let b = dma1[i].0.saturating_sub(self.dma0[i].0);
+                let c = dma1[i].1.saturating_sub(self.dma0[i].1);
+                let _ = write!(
+                    parts,
+                    " {} {:.1} MiB/{}",
+                    n,
+                    b as f64 / (1024.0 * 1024.0),
+                    c
+                );
+            }
+            eprintln!("dma ledger:{parts}");
+        }
+        let mut st = gen_stats(&g, req, shop.load_s, self.t_req, self.image, session);
+        st.queue_s = self.queue_s;
+        // Reasoning tokens for `usage.completion_tokens_details`: the answer's tokens before the
+        // think-close tag; 0 when thinking is off (no tag emitted) or the tag id is unknown.
+        st.reasoning_n = match shop.opt.think_end {
+            Some(end) => g.tokens.iter().position(|&t| t == end).unwrap_or(0),
+            None => 0,
+        };
+        self.sink.take().unwrap().finish(Ok(st));
+        shop.load_s = 0.0;
     }
 
     /// Answers the job with a failure of the engine.

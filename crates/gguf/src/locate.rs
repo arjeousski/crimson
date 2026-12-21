@@ -4,6 +4,7 @@
 //! Model: `AMD_ENGINE_MODEL` if set (and nothing else then), otherwise the first that exists of
 //! `./models/`, the build checkout's `models/` (source builds only), `$XDG_DATA_HOME/amd-engine/`
 //! (`~/.local/share/amd-engine/`) and `~/Downloads/`.
+//! N-gram table: `AMD_ENGINE_NGRAM` if it names an existing file (see [`ngram`]).
 //! Projector: `AMD_MMPROJ` if set, otherwise beside the model, then the same directories.
 //! DFlash2 drafter (optional): `AMD_DFLASH` if set, otherwise beside the model or in the same directories,
 //! directly or under `Qwen4-35B-A3B-dflash2-unsloth/`.
@@ -102,6 +103,13 @@ pub fn model_path() -> PathBuf {
         eprintln!("{e}");
         model_candidates().swap_remove(0)
     })
+}
+
+/// The n-gram table file `AMD_ENGINE_NGRAM` names, if it exists: a GGUF holding only
+/// `per_layer_token_embd.weight` ([`crate::Model::open_with_ngram`]). None = the table
+/// comes from the model's own shards.
+pub fn ngram() -> Option<PathBuf> {
+    env_path("AMD_ENGINE_NGRAM").filter(|p| p.is_file())
 }
 
 /// Every path the vision projector is looked for at, in order.

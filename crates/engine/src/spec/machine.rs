@@ -84,6 +84,8 @@ pub struct Gen<'a> {
     cut: bool,
     t_gen: Instant,
     tl: Timeline,
+    /// XT2 instrumentation: previous round's MoeCache counters for the per-round delta.
+    moe_prev: crate::moe_cache::MoeCacheStats,
 }
 
 fn lap(t: &mut Instant) -> f64 {
@@ -162,6 +164,7 @@ impl<'a> Gen<'a> {
             cut: false,
             t_gen: t0,
             tl: Timeline::default(),
+            moe_prev: Default::default(),
         };
         g.defer_end = g.defer_append(dec, sess);
         if g.pos >= np - 1 {
@@ -259,6 +262,8 @@ impl<'a> Gen<'a> {
         self.index = (self.index_job.take()).map_or_else(Default::default, |h| h.join().unwrap());
         self.index.mark();
         self.st.pre_join_s = t_join.elapsed().as_secs_f64();
+        // XT31 (gated `MOE_PRELOAD=1` inside): bulk-DMA the prefill-profiled experts before rounds.
+        dec.moe_preload()?;
         self.region = self.cfg.suffix.map_or(suffix::Region::Answer, |p| {
             p.track(suffix::Region::Answer, prompt)
         });

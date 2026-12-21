@@ -48,6 +48,7 @@ pub struct Stats {
     pub park_refused: bool,
     pub evicted: usize,
     pub thinned: usize,
+    pub trimmed: usize,
     pub cache_events: Vec<CacheEvent>,
     /// Resident sequences (TODO MA2): the one that took the request, whether the decoder changed to
     /// it for this request and the wall seconds of that; `forked`: the start was copied from another
@@ -164,6 +165,15 @@ pub struct RoundLog {
     pub draft_ms: f32,
     pub verify_ms: f32,
     pub round_ms: f32,
+    /// Per-round MoeCache delta (XT2 instrumentation): routed-expert misses, DMA runs and bytes,
+    /// wall ms inside `ensure`, and per-layer miss counts (only spilled layers are nonzero).
+    pub moe_misses: u32,
+    pub moe_miss_runs: u16,
+    pub moe_dma_bytes: u32,
+    pub moe_dma_ms: f32,
+    pub moe_layer_misses: [u8; 40],
+    /// Missed `(layer, expert)` IDs this round (XT8 locality probe); empty unless logged.
+    pub moe_miss_ids: Vec<(u8, u16)>,
 }
 
 /// One round sampled by the expert log (TODO B5).

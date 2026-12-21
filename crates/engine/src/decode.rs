@@ -30,10 +30,11 @@ pub use cache::{HostCacheMemory, resident_host_bytes};
 mod ckpt;
 mod commit;
 mod config;
-mod scratch;
+pub(crate) mod scratch;
 mod seat;
 mod side;
 pub use ckpt::*;
+pub(crate) use ckpt::pages::PAGE_CELLS;
 pub use config::seq_room;
 pub use side::SideLease;
 mod build;
@@ -78,11 +79,11 @@ enum Mixer {
     Attn(AttnW, AttnCache),
 }
 
-struct Layer {
+pub(crate) struct Layer {
     hc_attn: MixerW,
     hc_ffn: MixerW,
     mixer: Mixer,
-    moe: MoeW,
+    pub(crate) moe: MoeW,
 }
 
 struct Kernels {
@@ -162,8 +163,13 @@ struct MtpWeights {
     hc_attn: MixerW,
     hc_ffn: MixerW,
     attn: AttnW,
-    moe: MoeW,
+    pub(crate) moe: MoeW,
     head: MixerW,
+}
+
+pub(super) struct SplitCmds<'g> {
+    pub(super) chunks: Vec<Commands<'g>>,
+    pub(super) layers: Vec<usize>,
 }
 
 pub struct Decoder<'g> {
@@ -184,13 +190,25 @@ pub struct Decoder<'g> {
     hosts: Vec<Buffer>,
     /// A second set of host blocks without a sequence (TODO T5, [`Decoder::park`]); mostly empty.
     host_spare: Vec<Buffer>,
-    /// One idle set of packed K/V buffers, still charged to the host cache.
-    packed_spare: Vec<Buffer>,
-    /// Cells in the idle payload still identical to the active sequence.
-    packed_prefix: u32,
+    /// XT82 Phase 3 Step 2a/4: prefix-deduped page store (unique page-sets,
+    /// refcounted) + (page_start, token_hash) index. Buffers stay charged
+    /// until their entry is reclaimed under pressure.
+    page_store: Vec<ckpt::pages::PageEntry>,
+    page_index: std::collections::HashMap<(u32, u64), Vec<usize>>,
+    /// Store entry ids whose bytes the device currently holds, per page
+    /// (resident-prefix skip in `restore_pages`); cleared when device KV is
+    /// rewritten by prefill/reset/another materialization path.
+    seated_pages: Vec<usize>,
+    /// Monotonic tick stamping page-store touches (LRU reclaim order).
+    store_tick: u64,
+    /// Cumulative page-store counters (hits/copies/skips/traversals).
+    page_stats: ckpt::pages::PageStats,
     host_cache: HostCacheMemory,
     /// Host memory that parking leaves free ([`Decoder::set_park_keep`]).
     park_keep: u64,
+    /// XT82: this park copies instead of handing over (set by the session when
+    /// another handed entry is already on the shelf); consumed by the next park.
+    pub(crate) force_copy_park: bool,
     /// Tiered cache: what host memory and the rings hold, trunk caches and MTP cache.
     tier: [tier::Tier; 2],
     /// Slot cache (TODO T3, `attn/slots.rs`): slots per cache (0 = none), the slot block of every
@@ -198,6 +216,10 @@ pub struct Decoder<'g> {
     kv_slots: u32,
     slotbufs: Vec<Buffer>,
     slot_top: [u32; 2],
+    /// XT29 (`MOE_SCRATCH_POOL=1`): per-cache and total deep-KV plane bytes when the planes live at
+    /// the prefill scratch tail (0 = planes in the MoE pool tail, the default geometry).
+    scratch_planes_per: u64,
+    scratch_planes_total: u64,
     /// Sequences with images (TODO V6): `u32 [cell][4]` = M-RoPE position (t, y, x, -) of every cell.
     mpos: Option<Buffer>,
     /// (cell, delta): every cell from `cell` on holds the text position `cell - delta` three times.
@@ -249,6 +271,9 @@ pub struct Decoder<'g> {
     h_src: HSrc,
     /// Position of column 0 of the last window.
     win_pos: u32,
+    /// XT74: round tick written to the step buffer (`STEP_TICK`) each step/window
+    /// call; the moe_check kernel decays freq by age in these ticks.
+    step_tick: u64,
     /// The MTP cache holds the cells of positions `< mtp_pos` (later cells are leftovers of drafts).
     mtp_pos: u32,
     /// Draft commands by (address of the first hidden row, catch-up steps, depth), recorded on first use.
@@ -262,6 +287,15 @@ pub struct Decoder<'g> {
     slots: Vec<Slot>,
     /// Released slot memory, reused by the next checkpoint.
     slot_free: Vec<Buffer>,
+    /// XT52 (`CKPT_ASYNC=1`): device staging buffer that checkpoint drains copy from; `None` = sync drains.
+    ckpt_staging: Option<Buffer>,
+    /// XT52: timeline semaphore signaled when a staged drain has landed in its host slot.
+    ckpt_sem: Option<gpu::vk::Semaphore>,
+    /// XT52: signal value of the last submitted drain (0 = none outstanding).
+    ckpt_drain_val: u64,
+    /// XT52: the in-flight drain's command buffer, held until its signal lands. `Commands::drop`
+    /// frees the cb back to the pool; freeing one while the GPU still reads it corrupts execution.
+    ckpt_cmds: Option<Commands<'g>>,
     /// Chunked prefill ([`Decoder::prefill`]): kernels and scratch, allocated on first use.
     pf: Option<Box<prefill::Prefill>>,
     replica: Option<Box<replica::Replica<'g>>>,
@@ -273,6 +307,17 @@ pub struct Decoder<'g> {
     host: HostTimes,
     /// Expert-overlap telemetry ([`Decoder::set_expert_log`]); `None` = off.
     elog: Option<experts::ExpertLog<'g>>,
+    /// GPU MoE LRU cache for spilled (host-resident) layers; `None` = all layers resident.
+    pub(super) moe_cache: Option<crate::moe_cache::MoeCache>,
+    pub(super) cmd_split: Option<SplitCmds<'g>>,
+    pub(super) cmd_quiet_split: Option<SplitCmds<'g>>,
+    pub(super) cmd_win_split: [Option<(SplitCmds<'g>, u64)>; MAX_COLS],
+    pub(super) cmd_winq_split: [Option<(SplitCmds<'g>, u64)>; MAX_COLS],
+    /// Host-side phase timers of the window path ([`Decoder::set_phases`]); off by default.
+    phases_on: bool,
+    ph_tier: Vec<f64>,
+    ph_ensure: Vec<f64>,
+    ph_run: Vec<f64>,
     /// Tiered-cache bookkeeping time and cells, for the submission trace (`PF_TRACE`, TODO DC1).
     trace: trace::Acc,
     /// Debug (TODO DC1): every prefill chunk copies each round's selected blocks of the 10 trunk
@@ -338,9 +383,30 @@ enum MtpRun {
 }
 
 impl<'g> Decoder<'g> {
+    /// Current GPU MoE LRU cache counters (`None` if all layers fit in VRAM).
+    pub fn moe_cache_stats(&self) -> Option<crate::moe_cache::MoeCacheStats> {
+        self.moe_cache.as_ref().map(|mc| mc.stats)
+    }
+
+    /// `(active_slots, max_slots, kv_shared_active, prefill_ring_slots)` if `MoeCache` is active.
+    pub fn moe_cache_info(&self) -> Option<(usize, usize, bool, usize)> {
+        self.moe_cache.as_ref().map(|mc| {
+            let (cur, max) = mc.active_slots();
+            let (_, n_ring) = mc.prefill_ring_info();
+            (cur, max, mc.kv_active(), n_ring)
+        })
+    }
+
     pub fn destroy(mut self) {
         let g = self.gpu;
         self.replica = None;
+        // Review F2: prove any in-flight staged drain landed before freeing its command
+        // buffer, the staging buffer and the slot buffers (the XT52 Commands::drop hazard).
+        if self.ckpt_drain_val > 0
+            && let Some(sem) = self.ckpt_sem
+        {
+            let _ = g.wait_semaphore(sem, self.ckpt_drain_val);
+        }
         self.cmd = None;
         self.cmd_quiet = None;
         self.cmd_mtp = None;
@@ -348,6 +414,13 @@ impl<'g> Decoder<'g> {
         self.cmd_winq = [None, None, None, None];
         self.cmd_flush = None;
         self.cmd_draft.clear();
+        self.cmd_split = None;
+        self.cmd_quiet_split = None;
+        self.cmd_win_split = [None, None, None, None];
+        self.cmd_winq_split = [None, None, None, None];
+        if let Some(mc) = self.moe_cache.take() {
+            mc.destroy(g);
+        }
         self.split_off();
         self.pair = None;
         self.pair_idle.clear();
@@ -383,10 +456,14 @@ impl<'g> Decoder<'g> {
         }
         for b in (self.hosts.into_iter())
             .chain(self.host_spare)
-            .chain(self.packed_spare)
             .chain(self.slotbufs)
         {
             g.free(b);
+        }
+        for e in self.page_store {
+            for b in e.bufs {
+                g.free(b);
+            }
         }
         self.k.destroy(g);
     }

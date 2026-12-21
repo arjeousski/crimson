@@ -21,6 +21,7 @@ pub(super) fn gen_stats(
         prompt_s: s.prompt_s,
         predicted_n: g.tokens.len(),
         predicted_s: s.gen_s,
+        reasoning_n: 0,
         draft_n: s.drafted,
         draft_n_accepted: s.accepted,
         eog: g.eog,

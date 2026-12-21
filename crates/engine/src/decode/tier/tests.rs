@@ -99,22 +99,6 @@ fn new_prompt_after_wrap_uses_fresh_form() {
 }
 
 #[test]
-fn returned_payload_keeps_only_unwritten_cells() {
-    let mut prefix = 4093;
-    for (pos, n, expected) in [
-        (4093, 3, 4093),
-        (4090, 4, 4090),
-        (2001, 64, 2001),
-        (3000, 4, 2001),
-        (4093, 4, 0),
-        (100, 1, 0),
-    ] {
-        prefix = retained_prefix(prefix, 4096, pos, n);
-        assert_eq!(prefix, expected);
-    }
-}
-
-#[test]
 fn plain_through_last_slot_and_mirror_for_mixed_pairs() {
     use crate::attn::{shallow_limit, shallow_next};
     for hot in [41984, 106496, 131072, 147456] {
@@ -131,7 +115,10 @@ fn plain_through_last_slot_and_mirror_for_mixed_pairs() {
         assert!(!Tier::covers(&[cut, Tier::replaced(limit)], limit));
         if hot == limit {
             let mut direct = Tier::restored_ring(hot - 1);
-            assert_eq!(direct.before(hot, hot - 1, 1), (None, Some((0, HOT_AHEAD))));
+            // No from-ring deferral anymore: the mirror rebuilds at grain pace,
+            // capped per submission (MIRROR_CAP).
+            let grain = ((hot - 1) / 1024 * 1024).clamp(HOT_AHEAD - 1024, MIRROR_CAP);
+            assert_eq!(direct.before(hot, hot - 1, 1), (None, Some((0, grain))));
             assert!(Tier::covers(&[direct, cut], hot));
             direct.before(hot, hot, 1);
             assert!(!Tier::covers(&[direct, cut], hot));
@@ -140,13 +127,14 @@ fn plain_through_last_slot_and_mirror_for_mixed_pairs() {
 }
 
 #[test]
-fn restored_ring_mirrors_only_when_needed() {
+fn restored_ring_mirrors_at_grain() {
+    // No from-ring deferral: host history rebuilds eagerly at grain pace.
     let mut t = Tier::restored_ring(3000);
-    assert_eq!(t.before(8192, 3000, 4), (None, None));
+    assert_eq!(t.before(8192, 3000, 4), (None, Some((0, 2048))));
     // A cut followed by a full ring write evicts the entire kept prefix.
-    assert_eq!(t.before(8192, 2999, 8192), (None, Some((0, 2999))));
+    assert_eq!(t.before(8192, 2999, 8192), (None, Some((2048, 2999))));
     assert_eq!(t.before(8192, 2500, 1), (Some((0, 2500)), None));
-    assert_eq!(t.sync(2501), Some((0, 2501)));
+    assert_eq!(t.sync(2501), Some((2048, 2501)));
     assert_eq!(t.before(8192, 0, 2048), (None, None));
     assert_eq!(t.before(8192, 2048, 1), (None, Some((0, 2048))));
 }
@@ -230,7 +218,7 @@ fn ring_and_host_hold_what_the_kernels_read() {
                             if keep > 0 {
                                 let k = keep as usize;
                                 m.host[..k].copy_from_slice(&cells[..k]);
-                                m.t.prefix(keep);
+                                m.t.m = keep; // old Tier::prefix(len) set m = len; method removed by the collapse
                                 handed[1] += 1;
                             }
                             parked = Some((m.seq.clone(), cells, true));

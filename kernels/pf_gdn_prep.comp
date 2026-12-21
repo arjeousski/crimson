@@ -1,0 +1,134 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Stage 1 of chunked parallel WMMA GDN prefill (16 tokens/chunk).
+// Grid: (16 key_heads, n_chunks, 1). Block: 64 threads (2 waves: value heads j = h and j = h + 16).
+// Computes T = (I + A)^-1 and P per (value head, chunk) as FP16 [16][16] matrices.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t qkv;      // f32[T][8192]: q[0..2048] | k[2048..4096] | v[4096..8192]
+    uint64_t ba;       // f32[T][ba_stride]
+    uint64_t dt_bias;  // f32[32]
+    uint64_t a;        // f32[32]
+    uint64_t tp;       // f16[n_chunks][32][2][16][16]
+    uint n;            // real tokens that advance state
+    uint ba_stride;
+} p;
+
+shared float s_q[16][128];
+shared float s_k[16][128];
+shared float s_kk[16][16];
+shared float s_qk[16][16];
+shared float s_T[2][16][16];
+shared float s_gamma[2][16];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint c = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5;
+    uint lane = tid & 31u;
+    uint t0 = c * 16u;
+    uint m = p.n > t0 ? min(16u, p.n - t0) : 0u;
+
+    F32Buf qkv_b = F32Buf(p.qkv);
+    // Load q and k of chunk c (16 * 128 = 2048 floats, 64 threads -> 32 floats/thread).
+    for (uint idx = tid; idx < 2048u; idx += 64u) {
+        uint t = idx >> 7;
+        uint d = idx & 127u;
+        if (t < m) {
+            uint base = (t0 + t) * 8192u + h * 128u + d;
+            s_q[t][d] = qkv_b.v[base];
+            s_k[t][d] = qkv_b.v[base + 2048u];
+        } else {
+            s_q[t][d] = 0.0;
+            s_k[t][d] = 0.0;
+        }
+    }
+    barrier();
+
+    // Compute 16x16 dot products k_t . k_i and q_t . k_i (256 pairs, 64 threads -> 4 pairs/thread).
+    for (uint pair = tid; pair < 256u; pair += 64u) {
+        uint t = pair >> 4;
+        uint i = pair & 15u;
+        float kk = 0.0;
+        float qk = 0.0;
+        if (i <= t && t < m) {
+            for (uint d = 0u; d < 128u; d++) {
+                float ki = s_k[i][d];
+                if (i < t) kk += s_k[t][d] * ki;
+                qk += s_q[t][d] * ki;
+            }
+        }
+        s_kk[t][i] = kk;
+        s_qk[t][i] = qk;
+    }
+    barrier();
+
+    // Each wave handles one value head j = h + wave * 16.
+    uint j = h + wave * 16u;
+    F32Buf ba_b = F32Buf(p.ba);
+    float dtb = F32Buf(p.dt_bias).v[j];
+    float aj = F32Buf(p.a).v[j];
+
+    float beta = 0.0;
+    float g = 0.0;
+    if (lane < m) {
+        uint bo = p.ba_stride * (t0 + lane);
+        float cb = ba_b.v[bo + j];
+        float ca = ba_b.v[bo + 32u + j];
+        beta = 1.0 / (1.0 + exp(-cb));
+        float sx = ca + dtb;
+        float sp = sx > 20.0 ? sx : log(1.0 + exp(sx));
+        g = sp * aj;
+    }
+
+    // Inclusive prefix sum of g across lanes 0..15.
+    float gamma = g;
+    for (uint off = 1u; off < 16u; off <<= 1u) {
+        float prev = subgroupShuffleUp(gamma, off);
+        if (lane >= off && lane < 16u) gamma += prev;
+    }
+
+    // Initialize T = I and store gamma in shared memory.
+    if (lane < 16u) {
+        s_gamma[wave][lane] = gamma;
+        for (uint t = 0u; t < 16u; t++) {
+            s_T[wave][t][lane] = (t == lane) ? 1.0 : 0.0;
+        }
+    }
+    subgroupBarrier();
+
+    // Forward substitution: for row t = 1..15, lane i < t computes T[t][i] = -sum_{u=i..t-1} A[t][u] * T[u][i].
+    for (uint t = 1u; t < 16u; t++) {
+        float gt = s_gamma[wave][t];
+        float bt = subgroupShuffle(beta, t);
+        if (lane < t) {
+            float sum = 0.0;
+            for (uint u = lane; u < t; u++) {
+                float gu = s_gamma[wave][u];
+                float a_tu = bt * exp(gt - gu) * s_kk[t][u];
+                sum += a_tu * s_T[wave][u][lane];
+            }
+            s_T[wave][t][lane] = -sum;
+        }
+        subgroupBarrier();
+    }
+
+    // Write T and P as FP16 [16][16] to p.tp: [c][j][0..2][16][16].
+    F16Buf tp_b = F16Buf(p.tp);
+    uint tp_base = ((c * 32u + j) * 2u) * 256u;
+    if (lane < 16u) {
+        for (uint t = 0u; t < 16u; t++) {
+            float gt = subgroupShuffle(gamma, t);
+            float p_val = (lane <= t && t < m) ? exp(gt - gamma) * s_qk[t][lane] : 0.0;
+            tp_b.v[tp_base + t * 16u + lane] = float16_t(s_T[wave][t][lane]);
+            tp_b.v[tp_base + 256u + t * 16u + lane] = float16_t(p_val);
+        }
+    }
+}

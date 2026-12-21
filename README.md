@@ -1,3 +1,58 @@
+# AMD-XTX-Qwen4-Engine — Qwen4-35B-A3B on Radeon RX 7900 XT (20 GiB)
+
+> **RX 7900 XT derivative of [Maggus407/Crimson](https://github.com/Maggus407/Crimson)** (MIT) —
+> dynamic MoE VRAM budgeting, a GPU expert cache for the spilled layers, shared KV/MoE pools,
+> ring-ahead prefill streaming and prefill ring-keep fit the 24 GB-XTX engine on a 20 GiB card;
+> the adaptations also draw on `Theblackcat98/rdna3-qwen4-opt` and `Avalon`. Clone:
+> `git clone https://github.com/arjeousski/AMD-XTX-Qwen4-Engine.git`. **Everything after the
+> horizontal rule is the upstream README, verbatim** — its XTX numbers and instructions included.
+
+## Performance — RX 7900 XT (20 GiB)
+
+RX 7900 XT · text only · serving config (`--ctx 262144 --kv q8 --spec 2 --park-budget 10` + the serving env) · medians over repeats · binary `3e152e71`, 2026-12-18 · [protocol](bench/PROTOCOL.md) · raw measurement records on the `dev-records` branch
+
+| Workload | Cold prefill¹ | Cold decode¹ | Cold first token¹ | Warm resend² | Warm decode² | Misses cold→warm² |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| short (1,923) | 3,202 tok/s | 216.1 tok/s | 0.62 s | 45 ms | 216.0 tok/s | 156 → 21 |
+| long40k (~42K) | 2,902 tok/s | 225.4 tok/s | 14.6 s | 47 ms | 229.6 tok/s | 278 → 40 |
+| long80k (65,291) | 2,908 tok/s | 220.0 tok/s | 22.5 s | 48 ms | 219.9 tok/s | 277 → 31 |
+| long128k (127,998) | 2,790 tok/s | 230.6 tok/s | 45.9 s | 49 ms | 220.8 tok/s | 246 → 22 |
+| long250k (249,978) | 2,617 tok/s | 211.3 tok/s | 95.6 s | 25.7 s³ | 206.2 tok/s | 218 → 111 |
+
+¹ Current stack at the serving config — full methodology, the older December-12 bench-endpoint table and the per-feature breakdowns: [7900xt.md](7900xt.md) → Benchmark detail.
+² Warm = same-run resend; at ≤128K it hits the full prefix. Warm-resend first-token latency is box/session-state dependent — ~45–49 ms in this run; the 19–21 ms measured 2026-12-14 (same binary + serving config) has not reproduced since and is not a code or config change. ³ 250K warm resends are bimodal in this harness (interleaved eviction); back-to-back resends hit the full prefix at every depth.
+
+Sparse decode — opt-in `engine/xtx-sparse` build + `SPARSE_ALLOW_XT=1`, adopted live — measures a small positive on this card (+1–4 % decode at short/mid depths, −1 % at 250K, text-identical); breakdown in [7900xt.md](7900xt.md).
+
+## Recommended run settings
+
+The numbers above come from this fork's serving configuration — the same one the engine box runs
+(every knob explained in [7900xt.md](7900xt.md) → Knobs; the box adds `--mmproj`,
+`--host-cache-budget 12` and a `--round-log` path on top):
+
+```sh
+cargo build --release --locked -p server --features engine/xtx-sparse
+
+PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1 MOE_SCRATCH_POOL=1 MOE_RING_KEEP=1 CKPT_EVERY=4096 \
+  SPARSE_ALLOW_XT=1 AMD_ENGINE_DEVICE_KEEP_MIB=64 MOE_STATIC_PIN=1 MOE_DEVICE_CHECK=1 \
+  MOE_PIN_EXT=2 MOE_DYNAMIC_PIN=1 MOE_PARK_HAND_MIN=131072 MOE_PARK_VICTIM_RETRY=1 \
+  target/release/crimson-server --ctx 262144 --kv q8 --spec 2 --park-budget 10 --kv-hot 65536
+```
+
+`MOE_SEM_FINE` / `MOE_EXT_C` are default-ON and stay unset.
+
+## Fork documentation
+
+- [7900xt.md](7900xt.md) — XT technical detail: file-level changes, VRAM/host layout, the MoE how-it-works section, benchmark methodology and breakdowns, serving setup, every knob and env setting
+- [docs/parked-storage.md](docs/parked-storage.md) — parked-session host storage as it works today: paged prefix-shared shelf, budgets, age-based eviction, refusal retry, plus the tried-and-rejected record
+- [docs/layer-and-expert-selection.md](docs/layer-and-expert-selection.md) — expert pin and layer-selection research, and where we landed
+- Measurement records (XT cards, bench results, dev todos): the `dev-records` branch · harnesses: `bench/bench_levels.py` (interleaved A/B), `bench/bench_7900xt.py`, window protocol in `bench/WINDOWS.md`
+
+---
+
+<!-- Everything below this line is the upstream README (Maggus407/Crimson, master),
+     reproduced verbatim and unmodified — not this fork's numbers or instructions. -->
+
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/crimson-dark.svg">

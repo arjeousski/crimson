@@ -97,6 +97,34 @@ impl Scratch {
     }
 }
 
+/// Total bytes of the wscratch arena that `Decoder::with_seqs` allocates before MoE pool sizing:
+/// per-token verify-window buffers × MAX_COLS (256 B aligned), one GDN commit store per
+/// non-attention layer, and the PLE store. Shared with `cardfit`'s slot prediction so the mirror
+/// cannot drift from the allocator (P2.0b increment 3).
+pub fn wscratch_bytes(ctx: u32) -> u64 {
+    let mut total = 0u64;
+    // Counting pass: the closure only sums what the real allocation would take.
+    Scratch::alloc(ctx, MAX_COLS as u64, &mut |n| {
+        total += n.next_multiple_of(256);
+        Ok(0)
+    })
+    .expect("the counting pass cannot fail");
+    let store_bytes: u64 = GdnStore::BYTES
+        .iter()
+        .map(|b| b.next_multiple_of(256))
+        .sum();
+    let n_gdn = (0..N_LAYER).filter(|&i| !is_attn(i)).count() as u64;
+    total + n_gdn * store_bytes + STORE_BYTES
+}
+
+/// Device bytes of the per-layer GDN state arena (`with_seqs`: one `GdnState` per
+/// non-attention layer, 256 B aligned). Shared with `cardfit`'s slot prediction so the mirror
+/// cannot drift from the allocator.
+pub fn gdn_state_bytes() -> u64 {
+    let n_gdn = (0..N_LAYER).filter(|&i| !is_attn(i)).count() as u64;
+    n_gdn * GdnState::BYTES.next_multiple_of(256)
+}
+
 #[test]
 fn arena_order() {
     let mut sizes = vec![];

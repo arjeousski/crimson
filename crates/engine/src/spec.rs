@@ -46,6 +46,9 @@ pub use side::{SideError, SideStart};
 mod shelf;
 pub mod suffix;
 pub mod swarm;
+mod victim;
+mod victim_plan;
+mod prefix_plan;
 pub use session::{ParkOutcome, Session};
 use session::{SWAP_MIN, checkpoint};
 use timeline::{Probe, Side};
@@ -183,14 +186,26 @@ pub struct Config<'a> {
 }
 
 impl Config<'_> {
-    /// Defaults for serving: prompt checkpoints every 2,048 tokens, generation checkpoints every 256,
-    /// up to three parked sequences within the 4 GiB shelf budget (and one of them handed over
+    /// Defaults for serving: prompt checkpoints every 1,024 tokens, generation checkpoints every 256,
+    /// up to eight parked sequences within the 10 GiB shelf budget (and one of them handed over
     /// with its host blocks, see [`Session`]).
-    pub const CKPT_EVERY: usize = 2048;
+    pub const CKPT_EVERY: usize = 1024;
     pub const CKPT_GEN: usize = 256;
-    pub const PARK: usize = 3;
+    pub const PARK: usize = 8;
     /// Default byte budget for parked conversations, configurable via [`Session::set_park_budget`].
     pub const PARK_BUDGET: u64 = 4 << 30;
+}
+
+/// Prompt-checkpoint interval: `CKPT_EVERY` when set to a valid number, else [`Config::CKPT_EVERY`].
+/// Resolved once and cached — serving configuration is fixed for the life of the process.
+pub fn ckpt_every() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CKPT_EVERY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(Config::CKPT_EVERY)
+    })
 }
 
 /// Feeds `prompt` from an empty sequence (token by token: there is no prefill path yet) and produces up

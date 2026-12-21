@@ -30,13 +30,19 @@ pub(crate) fn configure(
     flag: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
     opt.placement.keep = limits::keep()?;
+    let manual = arg("--host-expert-layers");
+    // Admission (choose_serving) is the DEFAULT serving path: it auto-tunes the spill count to
+    // the card's real VRAM (fork semantics, Suite 0 A/B parity). Upstream's limits module supplies
+    // the env-configurable cap/keep; --host-expert-layers N opts out to the legacy fit-or-fail
+    // gate; auto from manual.is_none() keeps them mutually exclusive.
+    let auto = flag("--auto-host-experts") || manual.is_none();
     // Extended contexts always have to pass pre-upload placement, including
     // a default server with no explicit cap or expert placement options.
     opt.placement.long = opt.ctx > 262144;
     opt.placement.fixed_hot = flag("--kv-hot") || std::env::var_os("KV_HOT").is_some();
     opt.host_expert_layers = opt.placement.configure(
-        flag("--auto-host-experts"),
-        arg("--host-expert-layers"),
+        auto,
+        manual,
         limits::cap(arg("--vram-cap-mib"))?,
         arg("--spill-order"),
     )?;
@@ -175,6 +181,18 @@ fn runtime(
     } else {
         None
     };
+    // Admission must reserve the MoE pool target and fixed buffers, not just
+    // decoder+prefill: feed the fork's tuned partition in as the reserve floor so
+    // choose_serving spills enough to leave the pool its bytes (mirrors the
+    // pre-merge server reserve = max(user floor, Budgets::total)).
+    let budgets = engine::budget::Budgets::compute(
+        opt.ctx,
+        opt.hot,
+        opt.kv_q8,
+        Decoder::prefill_plan_bytes(opt.ctx),
+        opt.seqs,
+        engine::budget::moe_target_mib(),
+    );
     Ok(Runtime {
         ctx: opt.ctx,
         hot: opt.hot,
@@ -184,7 +202,7 @@ fn runtime(
         shortlist,
         row: w.output.ty().row_bytes(2048),
         ple: w.ngram.mapped_bytes,
-        reserve: opt.reserve,
+        reserve: opt.reserve.max(budgets.total()),
         cache_limit: opt.host_cache_budget,
         park: if opt.park == 0 { 0 } else { opt.park_budget },
         vision,
@@ -207,7 +225,13 @@ pub fn print(
         (g.name.clone(), Snapshot::read(&g, opt.placement.cap)?)
     };
     let (result, mut report) = select(w, opt, special, &name, &s);
-    report["placement_order"] = json!(opt.placement.order.clone().unwrap_or_default().layers(40));
+    report["placement_order"] = json!(
+        opt.placement
+            .order
+            .clone()
+            .unwrap_or_else(engine::weights::tuned_spill_order)
+            .layers(40)
+    );
     println!("{report}");
     result.map(|_| ())
 }

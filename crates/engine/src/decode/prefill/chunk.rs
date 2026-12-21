@@ -27,7 +27,11 @@ fn candidates(chunk: u32, hot: u32, limit: u32) -> Vec<u32> {
 }
 
 fn server_chunk(name: &str, format: PrefillFormat, fits: impl FnOnce() -> bool) -> u32 {
-    if is_xtx(name) && format == PrefillFormat::F16 && fits() {
+    let model = name.split_once(" (").map_or(name, |(model, _)| model);
+    // RX 7900 XTX upstream, plus the 7900 XT in this fork: measured best on
+    // both, and the fits() budget check is what keeps a smaller card safe.
+    let big = is_xtx(name) || model.ends_with("RX 7900 XT");
+    if big && format == PrefillFormat::F16 && fits() {
         LARGE
     } else {
         1024
@@ -212,7 +216,7 @@ mod tests {
         for f in [PrefillFormat::Split, PrefillFormat::Dense] {
             assert_eq!(server_chunk(xtx, f, || unreachable!()), 1024);
         }
-        for name in ["RX 7900 XT", "RX 7900 XTXM", "AMD Radeon AI PRO R9700"] {
+        for name in ["RX 7900 XTXM", "AMD Radeon AI PRO R9700"] {
             assert_eq!(
                 server_chunk(name, PrefillFormat::F16, || unreachable!()),
                 1024
@@ -221,9 +225,19 @@ mod tests {
     }
 
     #[test]
+    fn promote_xt_f16_when_it_fits() {
+        let xt = "AMD Radeon RX 7900 XT (RADV NAVI31)";
+        assert_eq!(server_chunk(xt, PrefillFormat::F16, || true), 2048);
+        assert_eq!(server_chunk(xt, PrefillFormat::F16, || false), 1024);
+        for f in [PrefillFormat::Split, PrefillFormat::Dense] {
+            assert_eq!(server_chunk(xt, f, || unreachable!()), 1024);
+        }
+    }
+
+    #[test]
     fn respect_both_heap_layouts_and_device_reserve() {
         let scratch = 420 << 20;
-        let need = scratch + gpu::DEVICE_KEEP;
+        let need = scratch + gpu::device_keep();
         let bar = Some(32 << 20);
         assert!(has_room(scratch, LARGE, need, bar));
         let private = 230 << 20;

@@ -149,6 +149,8 @@ impl<'g> Decoder<'g> {
             }
         }
         r.phase("gdn_scan");
+        let use_wmma = std::env::var("PF_GDN_WMMA").is_ok_and(|v| v == "1")
+            && !std::env::var("PF_EXACT").is_ok_and(|v| v == "1");
         let sequential = |r: &mut Recorder<'g>| {
             r.dispatch(
                 &pf.delta.0,
@@ -167,29 +169,64 @@ impl<'g> Decoder<'g> {
                 },
             );
         };
-        #[cfg(feature = "kernel-tuning")]
-        if let Some([prep, scan]) = &pf.delta_prep {
-            let args = PrepDeltaArgs {
-                s: state,
-                qkv: s.qkv,
-                ba: s.ba,
-                dt_bias: w.dt_bias,
-                a: w.a,
-                o: s.o,
-                scr: a.fam + bytes,
-                n: nr,
-                ba_stride: 64,
-                n_all: n,
-                pad: 0,
-            };
-            r.dispatch(prep, [32, n / 16, 1], &args);
+        if nr >= 16 && use_wmma {
+            let n_chunks = nr.div_ceil(16);
+            r.dispatch(
+                &pf.gdn_prep,
+                [16, n_chunks, 1],
+                &GdnPrepArgs {
+                    qkv: s.qkv,
+                    ba: s.ba,
+                    dt_bias: w.dt_bias,
+                    a: w.a,
+                    tp: s.tp,
+                    n: nr,
+                    ba_stride: 64,
+                },
+            );
             r.barrier();
-            r.dispatch(scan, [8, 32, 1], &args);
+            r.dispatch(
+                &pf.gdn_scan,
+                [32, 1, 1],
+                &GdnScanArgs {
+                    s: state,
+                    qkv: s.qkv,
+                    ba: s.ba,
+                    dt_bias: w.dt_bias,
+                    a: w.a,
+                    tp: s.tp,
+                    o: s.o,
+                    n: nr,
+                    ba_stride: 64,
+                    n_all: n,
+                    pad: 0,
+                },
+            );
         } else {
+            #[cfg(feature = "kernel-tuning")]
+            if let Some([prep, scan]) = &pf.delta_prep {
+                let args = PrepDeltaArgs {
+                    s: state,
+                    qkv: s.qkv,
+                    ba: s.ba,
+                    dt_bias: w.dt_bias,
+                    a: w.a,
+                    o: s.o,
+                    scr: a.fam + bytes,
+                    n: nr,
+                    ba_stride: 64,
+                    n_all: n,
+                    pad: 0,
+                };
+                r.dispatch(prep, [32, n / 16, 1], &args);
+                r.barrier();
+                r.dispatch(scan, [8, 32, 1], &args);
+            } else {
+                sequential(r);
+            }
+            #[cfg(not(feature = "kernel-tuning"))]
             sequential(r);
         }
-        #[cfg(not(feature = "kernel-tuning"))]
-        sequential(r);
         r.barrier();
         // pack16 supplies zeroes beyond the last real row. Exact mat-vecs
         // bypass packing and read all four columns of their final batch.

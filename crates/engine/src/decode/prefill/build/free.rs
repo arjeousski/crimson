@@ -20,6 +20,8 @@ impl Prefill {
             self.comb,
             self.conv,
             self.delta.0,
+            self.gdn_prep,
+            self.gdn_scan,
             self.ple_mix,
             self.ple_conv,
             self.sort,
@@ -28,6 +30,7 @@ impl Prefill {
         ]
         .into_iter()
         .chain(self.attn_q8_ring)
+        .chain(self.stage_k)
         .chain(self.pair.into_iter().flat_map(pair::Pair::kernels))
         {
             gpu.destroy_kernel(k);
@@ -58,7 +61,9 @@ impl Prefill {
         if let Some(i) = self.img {
             i.destroy(gpu);
         }
-        gpu.free(self.buf);
+        if !self.arena_alias {
+            gpu.free(self.buf);
+        }
         gpu.free(self.pstep);
         gpu.free(self.ple_emb);
     }

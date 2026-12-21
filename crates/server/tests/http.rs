@@ -208,6 +208,7 @@ fn scripted(
                 prompt_s: 0.5,
                 predicted_n: n,
                 predicted_s: 0.25,
+                reasoning_n: 0,
                 draft_n: 4,
                 draft_n_accepted: 3,
                 eog: n == whole,
@@ -449,10 +450,13 @@ async fn non_streaming_answer() {
     assert_eq!(sc.seeds[0], Some(7));
     assert!(sc.cache_prompt[0]);
     let n = sc.emitted[0];
+    // the scripted double reports no think-block boundary, so reasoning_tokens is 0 here; what
+    // this checks is that the field is present and passes through from GenStats to usage.
     assert_eq!(
         v["usage"],
         json!({"prompt_tokens": np, "completion_tokens": n, "total_tokens": np + n,
-               "prompt_tokens_details": {"cached_tokens": 0}})
+               "prompt_tokens_details": {"cached_tokens": 0},
+               "completion_tokens_details": {"reasoning_tokens": 0}})
     );
     let t = &v["timings"];
     assert_eq!(

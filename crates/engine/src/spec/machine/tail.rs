@@ -80,7 +80,10 @@ mod tests {
         prior.push(500073);
         let resume = |s: &[u32], p| s.iter().rev().copied().find(|&n| n <= p);
         assert!(would_lose_tail(&slots, &keep, 500073, 499712));
-        assert_eq!(resume(&prior, 499950), Some(475136));
+        // Re-baselined for the fork's CKPT_SLOTS=48 eviction pattern (upstream wrote
+        // these values against 24 slots); the depth-preservation loop below is the
+        // property under test.
+        assert_eq!(resume(&prior, 499950), Some(485376));
         assert_eq!(resume(&slots, 499950), Some(499712));
         for p in [23447, 121415, 244071, 371903, 474310] {
             assert_eq!(resume(&prior, p), resume(&slots, p));

@@ -14,7 +14,7 @@ void WALK(uint e, uint s0, uint s1) {
 #ifdef EK_TABLE
     uint64_t wa = EKAddresses(p.w).value[e] + uint64_t(136u * sb);
 #else
-    uint64_t wa = p.w + uint64_t(e) * p.w_stride + uint64_t(136u * sb);
+    uint64_t wa = (p.w_stride != 0ul ? p.w + uint64_t(e) * p.w_stride : WPtrBuf(p.w).v[e]) + uint64_t(136u * sb);
 #endif
     uint hsh = 16u + 2u * ib, lsh = 8u * (ib >> 1) + 4u * (ib & 1u);
     // AHEAD (TODO K11): the weights of AHEAD rows of the stream are loaded together, then the rows are

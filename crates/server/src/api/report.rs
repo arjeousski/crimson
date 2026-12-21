@@ -129,6 +129,7 @@ pub(super) fn usage(s: &GenStats, image_tokens: usize) -> Value {
         "completion_tokens": s.predicted_n,
         "total_tokens": prompt + s.predicted_n,
         "prompt_tokens_details": details,
+        "completion_tokens_details": json!({"reasoning_tokens": s.reasoning_n}),
     })
 }
 

@@ -37,14 +37,22 @@ layout(push_constant, scalar) uniform P {
     uint ring_end;
     uint64_t kh;   // host planes, HOT != 0 only
     uint64_t vh;
+    U32Buf smap;   // stage map of pf_stage (TODO DC3): block -> stage slot (< slots) or not staged; 0 = none
+    uint64_t sk;   // stage planes, a block as in the host planes
+    uint64_t sv;
+    uint slots;
 } p;
 // Tiered cache (TODO T2), as in attn_sparse.comp: 0 = every cell at kc / vc; otherwise those are rings of
-// HOT cells and a cell below ring_end − HOT is read from kh / vh.
+// HOT cells and a cell below ring_end − HOT is read from kh / vh — or from the
+// stage, when pf_stage gave its block a slot (the same bytes).
 layout(constant_id = 1) const uint HOT = 0;
-uint64_t cell_at(uint64_t card, uint64_t host, uint cell, uint j) {
+uint64_t cell_at(uint64_t card, uint64_t host, uint64_t stage, uint cell, uint j) {
     if (HOT != 0u) {
-        if (cell + HOT < p.ring_end) card = host;
-        else cell = cell % HOT;
+        if (cell + HOT < p.ring_end) {
+            uint s = p.slots != 0u ? p.smap.v[cell >> 2] : 0xFFFFFFFFu;
+            if (s < p.slots) return stage + uint64_t(((s * 4u + (cell & 3u)) * 2u + j) * 272u);
+            card = host;
+        } else cell = cell % HOT;
     }
     return card + uint64_t(cell * 2u + j) * 272ul;
 }
@@ -61,10 +69,10 @@ shared float el[64 * 8];            // e[cell][head]
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 // 8 integers of a cell (dims 8g .. 8g + 7) as f16 into ab[o ..]; zeros for a padding cell
-void ints8(uint64_t plane, uint64_t host, uint cell, uint j, uint g, uint o) {
+void ints8(uint64_t plane, uint64_t host, uint64_t stage, uint cell, uint j, uint g, uint o) {
     uint a = 0u, b = 0u;
     if (cell != NONE) {
-        Q8W w = Q8W(cell_at(plane, host, cell, j));
+        Q8W w = Q8W(cell_at(plane, host, stage, cell, j));
         a = w.v[4u + 2u * g];
         b = w.v[5u + 2u * g];
     }
@@ -74,8 +82,8 @@ void ints8(uint64_t plane, uint64_t host, uint cell, uint j, uint g, uint o) {
     }
 }
 // scale of block b of a cell
-float dscale(uint64_t plane, uint64_t host, uint cell, uint j, uint b) {
-    Q8W w = Q8W(cell_at(plane, host, cell, j));
+float dscale(uint64_t plane, uint64_t host, uint64_t stage, uint cell, uint j, uint b) {
+    Q8W w = Q8W(cell_at(plane, host, stage, cell, j));
     return unpackHalf2x16(w.v[b >> 1]).xy[b & 1u];
 }
 void main() {
@@ -119,7 +127,7 @@ void main() {
         [[unroll]] for (uint i = 0u; i < 4u; i++) acc[i] = ACC(0.0);
         for (uint ks = 0u; ks < 8u; ks++) {
             uint kk = 8u * hb + ks;
-            ints8(p.kc, p.kh, cell, j, 2u * kk + (l & 1u), w * 768u + (l >> 1) * 16u + 8u * (l & 1u));
+            ints8(p.kc, p.kh, p.sk, cell, j, 2u * kk + (l & 1u), w * 768u + (l >> 1) * 16u + 8u * (l & 1u));
             MA am;
             MB bm;
             coopMatLoad(am, ab, w * 384u, 8u, gl_CooperativeMatrixLayoutRowMajor);
@@ -139,7 +147,7 @@ void main() {
             uint slot = 2u * l + u, cell = cells[slot];
             s[u] = -1.0 / 0.0;
             if (cell != NONE) {
-                Q8W kw = Q8W(cell_at(p.kc, p.kh, cell, j));
+                Q8W kw = Q8W(cell_at(p.kc, p.kh, p.sk, cell, j));
                 float a = 0.0;
                 [[unroll]] for (uint b = 0u; b < 8u; b++) {
                     float d = unpackHalf2x16(kw.v[b >> 1]).xy[b & 1u];
@@ -174,8 +182,8 @@ void main() {
                 uint hh = l >> 2, c0 = 4u * (l & 3u);
                 [[unroll]] for (uint t = 0u; t < 4u; t += 2u) {
                     uint s0 = ct * 16u + c0 + t, c0c = cells[s0], c1c = cells[s0 + 1u];
-                    vec2 v = vec2(c0c != NONE ? el[s0 * 8u + hh] * dscale(p.vc, p.vh, c0c, j, b) : 0.0,
-                                  c1c != NONE ? el[(s0 + 1u) * 8u + hh] * dscale(p.vc, p.vh, c1c, j, b) : 0.0) * AS;
+                    vec2 v = vec2(c0c != NONE ? el[s0 * 8u + hh] * dscale(p.vc, p.vh, p.sv, c0c, j, b) : 0.0,
+                                  c1c != NONE ? el[(s0 + 1u) * 8u + hh] * dscale(p.vc, p.vh, p.sv, c1c, j, b) : 0.0) * AS;
                     vec2 hs = split_hi(v);
                     ab[(w * 768u + hh * 16u + c0 + t) / 2u] = h2(hs);
                     ab[(w * 768u + (8u + hh) * 16u + c0 + t) / 2u] = lo2(v, hs);
@@ -183,7 +191,7 @@ void main() {
             }
             // B [16 cells][16 dims] for the two dim tiles of the block
             [[unroll]] for (uint dtl = 0u; dtl < 2u; dtl++)
-                ints8(p.vc, p.vh, cell, j, 2u * (2u * b + dtl) + (l & 1u),
+                ints8(p.vc, p.vh, p.sv, cell, j, 2u * (2u * b + dtl) + (l & 1u),
                       w * 768u + 256u + dtl * 256u + r * 16u + 8u * (l & 1u));
             MA am;
             MB b0, b1;

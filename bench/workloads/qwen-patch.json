@@ -86,7 +86,7 @@
   }
  ],
  "max_tokens": 32768,
- "model": "qwen4-35b-amd-engine",
+ "model": "amd-engine",
  "stream": true,
  "stream_options": {
   "include_usage": true

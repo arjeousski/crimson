@@ -82,6 +82,10 @@ impl<'a> Gen<'a> {
         let round_s = r.t_round.elapsed().as_secs_f32();
         self.st.round_s.push(round_s);
         if cfg.round_log {
+            let cur = dec.moe_cache_stats().unwrap_or_default();
+            let md = cur.delta(&self.moe_prev);
+            self.moe_prev = cur;
+            let miss_ids = dec.moe_miss_ids().unwrap_or_default();
             self.st.log.push(RoundLog {
                 pos: (self.pos0 - 1) as u32,
                 source: DraftSource::None,
@@ -95,6 +99,12 @@ impl<'a> Gen<'a> {
                 draft_ms: (1e3 * r.draft_s) as f32,
                 verify_ms: (1e3 * trunk_s) as f32,
                 round_ms: 1e3 * round_s,
+                moe_misses: md.misses as u32,
+                moe_miss_runs: md.miss_runs as u16,
+                moe_dma_bytes: md.dma_bytes as u32,
+                moe_dma_ms: (1e3 * md.dma_s) as f32,
+                moe_layer_misses: md.layer_misses.map(|m| m.min(255) as u8),
+                moe_miss_ids: miss_ids,
             });
         }
         Ok(())

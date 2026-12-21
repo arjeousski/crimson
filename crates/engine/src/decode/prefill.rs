@@ -139,6 +139,28 @@ args!(DeltaArgs {
     n_all: u32,
     pad: u32
 });
+args!(GdnPrepArgs {
+    qkv: u64,
+    ba: u64,
+    dt_bias: u64,
+    a: u64,
+    tp: u64,
+    n: u32,
+    ba_stride: u32
+});
+args!(GdnScanArgs {
+    s: u64,
+    qkv: u64,
+    ba: u64,
+    dt_bias: u64,
+    a: u64,
+    tp: u64,
+    o: u64,
+    n: u32,
+    ba_stride: u32,
+    n_all: u32,
+    pad: u32
+});
 #[cfg(feature = "kernel-tuning")]
 args!(PrepDeltaArgs {
     s: u64,
@@ -151,7 +173,7 @@ args!(PrepDeltaArgs {
     n: u32,
     ba_stride: u32,
     n_all: u32,
-    pad: u32,
+    pad: u32
 });
 args!(PleMixArgs {
     key: u64,
@@ -304,6 +326,8 @@ pub(super) struct Prefill {
     conv: Kernel,
     xtx: Option<xtx::Fused>,
     delta: (Kernel, u32), // kernel and number of row groups per head
+    gdn_prep: Kernel,
+    gdn_scan: Kernel,
     #[cfg(feature = "kernel-tuning")]
     delta_prep: Option<[Kernel; 2]>,
     ple_mix: Kernel,
@@ -317,6 +341,10 @@ pub(super) struct Prefill {
     attn_q8_ring: Option<Kernel>,
     /// Two columns per tile (TODO D2), the default on the Q8_0 cache; `PF_ATTN_PAIR=0` = the kernels above.
     pair: Option<pair::Pair>,
+    /// `pf_stage` (TODO DC3) for the WMMA path (`PF_ATTN_WMMA=1`, no pair): the same kernel `Pair`
+    /// carries, built standalone so deep chunks can stage cold cells without the pair attend kernels
+    /// (XT76). Unused when `pair` is present (its own copy dispatches).
+    stage_k: Option<Kernel>,
     /// Not `PF_ATTN_WMMA=1` (or exact mode): the step's `attn_sparse`. The WMMA kernel matches it to 2.5e-7
     /// but is no faster yet (37.8 vs 39 ms per chunk, TODO 7.7), so it is opt-in.
     attn_f32: bool,
@@ -341,6 +369,8 @@ pub(super) struct Prefill {
     /// from `gemm.split` only with `PF_F16=dense`.
     exp_split: bool,
     pub(super) buf: Buffer,
+    /// XT28 experiment (`MOE_UNIFY_ARENA=1`): `buf` aliases the MoeCache pool - never free it.
+    pub(super) arena_alias: bool,
     /// Debug (`PF_EXACT=1`): every GEMM runs as exact f32 mat-vecs (4 tokens per dispatch) instead, so
     /// the chunk differs from token-by-token decoding only by the order of f32 sums.
     exact: bool,

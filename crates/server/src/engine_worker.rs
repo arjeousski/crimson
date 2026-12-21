@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
+pub mod cardfit;
 mod marks;
 mod options;
 pub mod placement;
@@ -257,6 +258,8 @@ fn session(
     }
     let mut sess = Session::for_decoder(&dec);
     sess.set_park_budget(setup.park);
+    // XT81: checkpoints retained per parked entry (fork), on top of the placement setup.
+    sess.set_park_ckpt_keep(opt.park_ckpt_keep);
     let park = if setup.park == 0 { 0 } else { opt.park };
     let mut load_s = t_load.elapsed().as_secs_f64();
     let waited = next.is_some();
@@ -288,6 +291,28 @@ fn session(
             // loaded at start (`preload`): no request's `load_ms`
             load_s = 0.0;
         }
+        let n_ring = dec.moe_cache_info().map_or(0, |x| x.3);
+        let gdn_mode = if std::env::var_os("PF_GDN_WMMA").is_some_and(|v| v == "1") {
+            "wmma"
+        } else {
+            "delta"
+        };
+        // Fork diagnostic (XT58): the KV hot ring and slot count this load sized for.
+        let hot = opt.hot;
+        let slots = if opt.hot < opt.ctx {
+            engine::attn::seq_slots(opt.ctx, opt.hot, opt.seqs)
+        } else {
+            0
+        };
+        eprintln!(
+            "engine: ctx {} | kv {} (hot {}, slots {}) | prefill ring {} | gdn {}",
+            opt.ctx,
+            if opt.kv_q8 { "q8" } else { "f16" },
+            hot,
+            slots,
+            n_ring,
+            gdn_mode,
+        );
         // TODO B9: what the load allocated, per buffer class and heap, against the heap budgets
         for l in memory.lines() {
             eprintln!("engine: {l}");

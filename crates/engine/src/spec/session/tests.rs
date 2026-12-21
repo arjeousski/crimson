@@ -143,6 +143,9 @@ fn run_prompt(
 #[test]
 #[ignore = "needs the GPU"]
 fn checkpoint_ownership() {
+    if !crate::gpu_test_room() {
+        return;
+    }
     let w = model::Weights::open(gguf::locate::model_path()).unwrap();
     let gpu = gpu::Gpu::new().unwrap();
     let (dw, _) = crate::weights::load(&gpu, &w.model, 1 << 30).unwrap();
@@ -217,6 +220,9 @@ fn check_accounting(s: &Session, d: &Decoder) {
 #[test]
 #[ignore = "needs the GPU"]
 fn host_cache_pressure() {
+    if !crate::gpu_test_room() {
+        return;
+    }
     let w = model::Weights::open(gguf::locate::model_path()).unwrap();
     let gpu = gpu::Gpu::new().unwrap();
     let (dw, _) = crate::weights::load(&gpu, &w.model, 1 << 30).unwrap();

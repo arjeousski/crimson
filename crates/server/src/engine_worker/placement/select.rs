@@ -18,7 +18,11 @@ pub(super) fn select(
         "spec":opt.depth.drafts(),"mtp_weights":opt.depth.drafts()>0,"expert_cache_bytes":0,"chunk":chunk});
     let result = (|| {
         let r = runtime(w, opt, special, chunk)?;
-        let order = opt.placement.order.clone().unwrap_or_default();
+        let order = opt
+            .placement
+            .order
+            .clone()
+            .unwrap_or_else(engine::weights::tuned_spill_order);
         let count = if opt.placement.auto {
             engine::budget::auto_count(name, s.cap, opt.placement.committed.get().copied())
         } else {
@@ -181,9 +185,23 @@ mod tests {
             for manual in [true, false] {
                 let mut opt = Options::serving();
                 opt.ctx = ctx;
-                configure(&mut opt, |_| None, |k| manual && k == "--kv-hot").unwrap();
-                assert_eq!(opt.placement.enabled(), ctx > 262144);
-                assert_eq!(opt.placement.report.is_some(), ctx > 262144);
+                // Fork: --host-expert-layers present opts out of auto admission to the
+                // legacy fit-or-fail gate (only long contexts force it); absent, auto
+                // admission is the default serving path and enables for every ctx.
+                configure(
+                    &mut opt,
+                    |k| {
+                        if k == "--host-expert-layers" && manual {
+                            Some("8".to_string())
+                        } else {
+                            None
+                        }
+                    },
+                    |k| manual && k == "--kv-hot",
+                )
+                .unwrap();
+                assert_eq!(opt.placement.enabled(), !manual || ctx > 262144);
+                assert_eq!(opt.placement.report.is_some(), opt.placement.enabled());
                 assert_eq!(
                     opt.placement.fixed_hot,
                     manual || std::env::var_os("KV_HOT").is_some()

@@ -10,7 +10,7 @@ crimson server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an Open
       [--preload] [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
       [--suffix auto|K | --no-suffix] [--shortlist 40960] [--prefill f16|dense|split]
       [--round-log FILE] [--alias NAME] [--temp N] [--top-p N] [--top-k N] [--presence-penalty N]
-      [--reasoning-budget N] [--no-tools-note] [--park 3] [--park-budget 4] [--host-cache-budget GIB]
+      [--reasoning-budget N] [--no-tools-note] [--park 3] [--park-budget 4] [--park-ckpt-keep 8] [--host-cache-budget GIB]
 
 Model and endpoint
   --model FILE|DIR     first shard or directory containing one compatible pair. Default:
@@ -36,11 +36,13 @@ Model and endpoint
   --device INDEX|NAME  the card to open, by its index in --list-devices or a part of its name.
                        Default: the RDNA3 Radeon card with the most VRAM. Any other card is
                        opened as asked and is unverified
+  --vram-cap-mib MIB   override what the server sees as this card's total/available VRAM, set
+                       to MIB MiB: load-time sizing (weights spill, pool) then uses that cap.
+                       Default: the card's real size. Env fallback: AMD_ENGINE_VRAM_CAP_MIB
   --host-expert-layers N  experimental, store routed experts of the first N trunk layers in RAM
                           (0 to 40, default 0). GPU reads over PCIe can be much slower.
-  --auto-host-experts  choose once on successful load, keep the count across reloads
+  --auto-host-experts  (default) choose the spill count once on load, keep it across reloads
   --spill-order IDS    measured permutation of all 40 layer IDs, comma separated
-  --vram-cap-mib MIB   testing only, lower each physical local heap budget
   --print-plan         print admission JSON without uploading weights or serving requests.
   --heap-snapshot FILE use a saved heap snapshot with --print-plan, no Vulkan access
   --list-devices       print the cards the Vulkan loader offers, and exit
@@ -52,6 +54,8 @@ Model and endpoint
   --park N             conversations parked in host memory, 0 to 64 (3). Zero disables parking.
   --park-budget GIB    shared budget for parked conversations, 1 to 1024 GiB (4).
                        Free host memory can further limit parking.
+  --park-ckpt-keep N   checkpoints retained per parked conversation, newest first
+                       (protected resume points always kept); 0 to 64 (48 = no cap)
   --host-cache-budget GIB  cap all host KV and checkpoint buffers, including resident and spare
                        planes, 1 to 1024 GiB. By default only heap headroom limits these buffers.
                        Model pages, token IDs and other process memory are separate.
@@ -103,7 +107,7 @@ Environment
   CRIMSON_ADAPTIVE_MTP  1 shortens repeated unsuccessful solo MTP rounds outside tool calls.
   PF_F16               prefill format when --prefill is omitted
   PF_MAX_TOK           prompt tokens per prefill chunk, a multiple of 64 up to 2048.
-                       Default 2048 on RX 7900 XTX with f16 and enough VRAM, otherwise 1024.
+                       Default 2048 on RX 7900 XT/XTX with f16 and enough VRAM, otherwise 1024.
   PF_BATCH_TOK         routed expert batch limit (auto, 0, 4096 or 8192). Auto on compatible XTX F16 loads.
   PF_XTX_PREFILL       V7 on the RX 7900 XTX (default 1). Set 0 to disable and restore the old batch default.
                        Auto tries 8192, then 4096 on RX 7900 XTX with 2048-token f16 chunks.
@@ -112,14 +116,14 @@ The model is opened at start and loaded into VRAM by the first chat request (--p
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 37] = [
+const VALUES: [&str; 38] = [
     "--confirm-context",
     "--heap-snapshot",
     "--spill-order",
-    "--vram-cap-mib",
-    "--ngram",
     "--park",
     "--park-budget",
+    "--park-ckpt-keep",
+    "--vram-cap-mib",
     "--host-cache-budget",
     "--host-expert-layers",
     "--seqs",
@@ -141,6 +145,7 @@ const VALUES: [&str; 37] = [
     "--suffix",
     "--prefill",
     "--mmproj",
+    "--ngram",
     "--image-min-tokens",
     "--image-max-tokens",
     "--vision-reserve",

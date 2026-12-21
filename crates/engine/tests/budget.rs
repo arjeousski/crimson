@@ -103,16 +103,14 @@ fn every_spill_boundary() {
         let full = snapshot(shared);
         for n in 0..=40 {
             let a = cost.choose(&m, &full, Some(n), &order).unwrap();
-            let raw = a.plan.bytes(Heap::Device)
-                + if shared {
-                    a.plan.bytes(Heap::Bar) + cost.bar
-                } else {
-                    0
-                };
+            // Merged-heap gate (Cost::price): weights fit against max(local,
+            // reserve) only. BAR tensors are absorbed by pool sizing on a shared
+            // heap and DRIVER_SLACK is dropped, so the device need charges neither
+            // (see price()'s comment). reserve is GIB in this profile.
             assert_eq!(
                 a.need[0],
-                raw + (cost.decoder + cost.prefill + gpu::DEVICE_KEEP).max(GIB)
-                    + engine::budget::DRIVER_SLACK
+                a.plan.bytes(Heap::Device)
+                    + (cost.decoder + cost.prefill + gpu::DEVICE_KEEP).max(GIB)
             );
             for size in [16, 20, 24] {
                 for free in [a.need[0] - 1, a.need[0], a.need[0] + 1] {
@@ -166,7 +164,16 @@ fn physical_cap_and_missing_budget() {
         assert_eq!(s.effective(0).free(), cap.unwrap_or(24 * GIB).min(24 * GIB));
         assert_eq!(s.effective(2).free(), 32 * GIB);
         let a = c.choose(&m, &s, None, &order).unwrap();
-        assert_eq!(a.layers.is_empty(), cap.unwrap_or(u64::MAX) >= 24 * GIB);
+        // Fork gate charges device need = weights + max(local,reserve) only (BAR
+        // absorbed by pool sizing on a shared heap). Measured all-device need for
+        // this profile is 21_633_470_720 B (~20.1 GiB): the full model fits on
+        // device iff effective free clears it, so a 20 GiB cap falls just short and
+        // spills one layer, while None/24/25 GiB caps fit. (Upstream's combined
+        // check needed ~24 GiB; the fork gate is leaner but still above 20.)
+        assert_eq!(
+            a.layers.is_empty(),
+            cap.unwrap_or(u64::MAX) >= 21_633_470_720
+        );
         assert!(a.need[0] <= s.effective(0).free());
     }
     let mut s = snapshot(false);
@@ -312,16 +319,28 @@ fn serving_tensor_set_matches_the_selected_depth() {
                 assert!(draft.iter().all(|p| p.heap == Heap::Device));
             }
         }
+        // Fork gate shifts the fit boundary down ~0.4 GiB (BAR no longer charged
+        // against device need on a shared heap), so no integer-GiB cap leaves text
+        // fitting while full spills. Assert the capacity response directly: at a
+        // roomy cap both fit; at a tight cap both spill, with full (MTP blk.40)
+        // needing at least as many host layers as text.
         let mut capped = s;
-        capped.cap = Some(20 * GIB);
+        capped.cap = Some(24 * GIB);
+        assert!(
+            cost.choose_serving(&m, &capped, None, &order, true)
+                .unwrap()
+                .layers
+                .is_empty()
+        );
+        capped.cap = Some(16 * GIB);
         let full = cost
             .choose_serving(&m, &capped, None, &order, true)
             .unwrap();
         let text = cost
             .choose_serving(&m, &capped, None, &order, false)
             .unwrap();
-        assert!(text.layers.is_empty());
-        assert!(!full.layers.is_empty());
+        assert!(!text.layers.is_empty());
+        assert!(full.layers.len() >= text.layers.len());
     }
 }
 
@@ -414,12 +433,11 @@ fn ordinary_device_reserve_matches_planned_two_seat_load() {
             let plan = cost
                 .choose(&m, &s, Some(12), &SpillOrder::default())
                 .unwrap();
-            let weights = plan.plan.bytes(Heap::Device)
-                + if shared {
-                    plan.plan.bytes(Heap::Bar)
-                } else {
-                    0
-                };
+            // Fork merged-heap gate: device need charges weights + reserve only;
+            // BAR-resident tensors are absorbed by MoE pool sizing at load, so they
+            // are not added here (charging them double-counts and tips one extra
+            // layer to host vs the tuned serving geometry).
+            let weights = plan.plan.bytes(Heap::Device);
             assert_eq!(plan.need[0], weights + cost.device_reserve(shared).unwrap());
             s.raw[0].budget = plan.need[0] - 1;
             if shared {
@@ -431,7 +449,9 @@ fn ordinary_device_reserve_matches_planned_two_seat_load() {
         cost.keep = gpu::DeviceKeep::from_mib(64).unwrap();
         assert_eq!(base - cost.device_reserve(true).unwrap(), 192 << 20);
         cost.reserve = u64::MAX;
-        assert!(cost.device_reserve(false).is_err());
+        // Fork gate: device_reserve is a plain max (no additive overflow path);
+        // an out-of-range reserve surfaces as price()'s checked_add overflow.
+        assert_eq!(cost.device_reserve(false).unwrap(), u64::MAX);
     }
 }
 
@@ -660,12 +680,10 @@ fn routed_batch_replaces_scratch_and_reserves_each_heap_once() {
             let c = r.cost_with_batch(batch).unwrap();
             let a = c.choose(&m, &s, Some(0), &order).unwrap();
             let bar = a.plan.bytes(Heap::Bar) + c.bar;
+            // Fork gate: device_reserve is a plain max -- no additive bar/slack path.
             assert_eq!(
                 a.need[0],
-                a.plan.bytes(Heap::Device)
-                    + if shared { bar } else { 0 }
-                    + (c.decoder + c.prefill + gpu::DEVICE_KEEP).max(c.reserve)
-                    + engine::budget::DRIVER_SLACK
+                a.plan.bytes(Heap::Device) + c.device_reserve(shared).unwrap()
             );
             assert_eq!(a.need[1], if shared { 0 } else { bar });
         }

@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// `MOE_PARK_LAZY` parsing ("1"/"true", case-insensitive), cached per process —
+/// separated from the [`OnceLock`] so it is unit-testable.
+fn lazy_gate_on() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| parse_lazy_gate(std::env::var("MOE_PARK_LAZY").ok().as_deref()))
+}
+
+/// Pure gate parsing for `MOE_PARK_LAZY`: on only for "1"/"true" (any case).
+fn parse_lazy_gate(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 impl<'g> Decoder<'g> {
     /// Explicit copy commands for a retained prefix plus the state restore.
     /// Excludes a possible source sync, later ring refills and re-checkpoint.
@@ -10,8 +22,8 @@ impl<'g> Decoder<'g> {
         (2 * cells + pooled) * self.caches.len() as u64 + self.checkpoint_bytes()
     }
 
-    /// Bytes per sequence position that [`Decoder::park`] copies (K/V cells and pooled keys of all
-    /// caches; the pooled keys alone, 64 B per cache, when the sequence is handed over).
+    /// Bytes per sequence position that [`Decoder::park`] copies (K/V cells and pooled keys of
+    /// all caches — paged shelf copies the full payload for handed parks too).
     pub fn park_bytes_per_token(&self) -> u64 {
         self.caches.len() as u64 * (2 * AttnCache::cell_bytes(self.kv_q8) + 64)
     }
@@ -23,28 +35,57 @@ impl<'g> Decoder<'g> {
         )
     }
 
-    // A tiered decoder retains one returned payload. Keep both plane offsets
-    // fixed as a conversation grows within a 1024-token allocation. Charge the
-    // whole allocation to both budgets but transfer only the live ranges.
-    fn capacity(&self, len: u32) -> (u64, u64) {
-        let n = if self.kv_hot < self.ctx && len <= self.kv_hot {
-            len.next_multiple_of(1024).min(self.kv_hot)
-        } else {
-            len
-        };
-        self.parked_cache_layout(n)
-    }
-
-    /// Whether [`Decoder::park`] hands the host blocks over at this length instead of copying the
-    /// cells: a tiered cache and a sequence longer than its ring (TODO T5).
+    /// Whether [`Decoder::park`] classifies this length as handed (tiered cache, longer than
+    /// its ring — TODO T5 lineage): the cells are copied from the host planes into pages and
+    /// the planes rotate to spare; the entry keeps the handed classification for shelf
+    /// exclusivity. XT82: `MOE_PARK_HAND_MIN` raises the threshold (tokens; default = ring
+    /// size, i.e. unchanged), and a session-forced copy (`force_copy_park`, set when another
+    /// handed entry is already shelved) always copies (from the ring/host mirror).
+    /// `MOE_PARK_NO_HAND=1` disables the classification entirely: the paged shelf copies every
+    /// park's payload anyway, so the rotation only duplicates the decoder's host-plane set
+    /// (charged against the cache cap), forces `rerecord_all()` on park, and arms the
+    /// one-handed shelf rules; with it off, every park is a plain copy.
     pub fn parks_handed(&self, len: u32) -> bool {
-        self.kv_hot < self.ctx && len > self.kv_hot
+        fn hand_off() -> bool {
+            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *F.get_or_init(|| {
+                std::env::var("MOE_PARK_NO_HAND")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            })
+        }
+        if hand_off() {
+            return false;
+        }
+        fn hand_min() -> u32 {
+            static F: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *F.get_or_init(|| {
+                std::env::var("MOE_PARK_HAND_MIN")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            })
+        }
+        self.kv_hot < self.ctx && !self.force_copy_park && len > self.kv_hot.max(hand_min())
     }
 
-    /// Payload without checkpoints or handed-over planes.
+    /// Lazy park (`MOE_PARK_LAZY=1`, default off): park sequences of at least the
+    /// ring size without copying — the KV payload stays in the decoder's planes
+    /// (GPU caches + host mirrors) as the sole copy, and the page snapshot is
+    /// taken lazily when another session needs the planes
+    /// ([`Decoder::copy_out_resident`]). Resuming the resident sequence at its
+    /// full length continues in place with no copy ([`Decoder::unpark_resident`]).
+    /// Mirrors [`Self::parks_handed`]'s gate and works independently of the handed
+    /// classification; a session-forced copy (`force_copy_park`, incl. the
+    /// prefix-park fallback) is never lazy. Below the ring, parks are paged as
+    /// before (the payload fits the card's planes anyway).
+    pub fn park_lazy(&self, len: u32) -> bool {
+        lazy_gate_on() && len >= self.kv_hot && !self.force_copy_park
+    }
+
+    /// Payload bytes a paged park of `len` cells occupies (all caches).
     pub(crate) fn park_payload(&self, len: u32) -> u64 {
-        let (cells, pooled) = self.capacity(len);
-        let cells = if self.parks_handed(len) { 0 } else { cells };
+        let (cells, pooled) = self.parked_cache_layout(len);
         (2 * cells + pooled) * self.caches.len() as u64
     }
 
@@ -55,65 +96,66 @@ impl<'g> Decoder<'g> {
     /// sequence can be resumed at any of its checkpoints, so take one at `len` first if its end matters.
     /// Fails with `OutOfBudget` when host memory is short; nothing is changed then.
     ///
-    /// A sequence longer than the ring of a tiered cache is handed over instead (TODO T5): it takes
-    /// the decoder's host blocks along, which hold all its cells, and only the pooled keys are
-    /// copied. The decoder goes on with the spare host blocks or new ones (`OutOfBudget` as above)
-    /// and keeps of the sequence what the ring holds: go on with [`Decoder::restore_from`],
-    /// [`Decoder::reset`] or [`Decoder::unpark`].
-    pub fn park(&mut self, len: u32) -> Result<Parked> {
-        self.park_for(len, None)
+    /// The payload lands in paged-shelf pages from a shared pool (the only
+    /// format). A sequence longer than the ring (`parks_handed`) additionally
+    /// gives up the decoder's host blocks: after the copy they rotate to the
+    /// spare set and the decoder goes on with spare or fresh blocks
+    /// (`OutOfBudget` as above), keeping of the sequence what the ring holds:
+    /// go on with [`Decoder::restore_from`], [`Decoder::reset`] or [`Decoder::unpark`].
+    pub fn park(&mut self, len: u32, seq: &[u32]) -> Result<Parked> {
+        self.park_with(len, seq, |_| Ok(()))
     }
 
-    /// [`Decoder::park`] when `next` is the parked sequence that [`Decoder::unpark`] brings back
-    /// right after it: if both are handed over, the decoder takes `next`'s host blocks at once and
-    /// needs no others in between.
-    pub fn park_for(&mut self, len: u32, next: Option<&mut Parked>) -> Result<Parked> {
-        self.park_with(len, next, true, |_| Ok(()))
-    }
-
-    /// Reserve the destination before taking the end checkpoint. Only consume a
-    /// donor's planes after the copies succeed. A donor can be the sequence
-    /// returning immediately or a planned eviction whose planes become scratch.
+    /// Reserve the destination before taking the end checkpoint. `seq` is
+    /// the token sequence being parked (page identity for dedup).
     pub(crate) fn park_with(
         &mut self,
         len: u32,
-        donor: Option<&mut Parked>,
-        returning: bool,
+        seq: &[u32],
         checkpoint: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<Parked> {
-        assert!(len > 0);
+        assert!(len > 0 && seq.len() >= len as usize);
+        // Lazy park: no page planning, charge or copy — the payload stays in the
+        // decoder's planes (the sole copy) until contention copies it out.
+        if self.park_lazy(len) {
+            return self.park_resident(len, seq, checkpoint);
+        }
         let c = self.cache_layout();
         let handed = self.parks_handed(len);
-        let donor = donor.filter(|p| handed && p.holds_host());
-        let fresh = handed && donor.is_none() && self.host_spare.is_empty();
+        let fresh = handed && self.host_spare.is_empty();
         let n = self.caches.len();
         let (cells, pooled) = self.parked_cache_layout(len);
-        let (stride, pool_capacity) = self.capacity(len);
-        let size = if handed {
-            pooled
-        } else {
-            2 * stride + pool_capacity
-        };
         let block = if fresh {
             AttnCache::host_bytes(self.ctx, self.kv_q8)
         } else {
             0
         };
-        let using_spare = handed && donor.is_none() && !fresh;
-        // A returned payload can be reused without allocating another set.
-        if handed || self.packed_spare.first().is_some_and(|b| b.size != size) {
-            self.release_packed();
-        }
-        let mut kv = std::mem::take(&mut self.packed_spare);
-        let need = size * (n - kv.len()) as u64 + block * n as u64;
-        if let Err(e) = self.cache_room(need, self.park_keep, using_spare) {
-            self.packed_spare = kv;
-            return Err(e);
-        }
-        self.packed_prefix = self.packed_prefix.min(len);
-        debug_assert!(
-            self.packed_prefix == 0 || (kv.len() == n && self.packed_prefix <= len && !handed)
-        );
+        let using_spare = handed && !fresh;
+        // Plan against the store index first: hash-hit pages need no new
+        // charge and no copy (byte-verified at fill time).
+        let mut plans = self.plan_pages(len, seq);
+        let hit_bytes: u64 = plans
+            .iter()
+            .map(|p| match p {
+                pages::PagePlan::Hit(id) => self.page_store[*id]
+                    .bufs
+                    .iter()
+                    .map(|b| b.size)
+                    .sum::<u64>(),
+                _ => 0,
+            })
+            .sum();
+        // Page buffers already in the store (hits and reusable free entries)
+        // need no new charge; the exact cap is enforced per allocation.
+        // A fresh host-block set is charged when the decoder needs new planes
+        // after a handed park.
+        let need = ((2 * cells + pooled) * n as u64)
+            .saturating_sub(hit_bytes)
+            .saturating_sub(self.page_free_bytes())
+            + block * n as u64;
+        self.cache_room(need, self.park_keep, using_spare)?;
+        // Reserve the page entries before the checkpoint.
+        let mut page_ids = self.take_pages(len, seq, &mut plans)?;
         // Keep the promised spare out of the free pool during the end checkpoint.
         let mut set = if using_spare {
             std::mem::take(&mut self.host_spare)
@@ -121,80 +163,148 @@ impl<'g> Decoder<'g> {
             Vec::new()
         };
         let result = (|| {
-            for _ in kv.len()..n {
-                kv.push(self.cache_buffer(size)?);
-                if fresh {
+            if fresh {
+                for _ in 0..n {
                     set.push(self.cache_buffer(block)?);
                 }
             }
             checkpoint(self)?;
-            // Taking the checkpoint can catch up the draft cache. Count
-            // those writes before deciding how much of the spare to keep.
-            let unchanged = self.packed_prefix;
-            // A complete ring can go directly to the packed buffer. A cut
-            // after wrap or an incomplete MTP ring still needs the mirror.
+            // A complete ring copies directly; a cut after wrap or an
+            // incomplete MTP ring still needs the mirror.
             let via_host = c.tiered() && !self.ring_covers(len);
             if via_host {
                 self.tier_sync(len)?;
             }
-            self.gpu.once(|r| {
-                for (i, (src, dst)) in self.caches.iter().zip(&kv).enumerate() {
-                    if handed {
-                        r.copy(src, c.pooled(), dst, 0, pooled);
-                        continue;
-                    }
-                    if via_host {
-                        r.copy(&self.hosts[i], c.hk(), dst, 0, cells);
-                        r.copy(&self.hosts[i], c.hv(), dst, stride, cells);
-                    } else if unchanged < len {
-                        // The returned buffer already has the unchanged prefix
-                        // at the same offsets. Refresh pooled keys in full,
-                        // including the block straddling a partial rewrite.
-                        let skip = u64::from(unchanged) * AttnCache::cell_bytes(self.kv_q8);
-                        r.copy(src, c.k() + skip, dst, skip, cells - skip);
-                        r.copy(src, c.v() + skip, dst, stride + skip, cells - skip);
-                    }
-                    r.copy(src, c.pooled(), dst, 2 * stride, pooled);
-                }
-            })
+            self.fill_pages(&mut page_ids, &mut plans, len, seq, via_host)
         })();
-        self.packed_prefix = 0;
         if let Err(e) = result {
             if using_spare {
                 self.host_spare = std::mem::take(&mut set);
+            } else {
+                for b in set {
+                    self.free_cache(b);
+                }
             }
-            for b in kv.into_iter().chain(set) {
-                self.free_cache(b);
-            }
+            self.release_page_ids(&page_ids);
             return Err(e);
         }
-        let mut host = Vec::new();
         if handed {
-            if let Some(p) = donor {
-                set = std::mem::take(&mut p.host);
-                if returning {
-                    self.tier_replaced(p.len);
-                } else {
-                    self.tier_handed();
-                }
+            self.tier_handed();
+            let old = self.hosts_swap(set);
+            if self.host_spare.is_empty() {
+                self.host_spare = old;
             } else {
-                self.tier_handed();
+                for b in old {
+                    self.free_cache(b);
+                }
             }
-            host = self.hosts_swap(set);
         }
         self.checkpoint_trim(len, false);
+        let page_bytes: u64 = page_ids
+            .iter()
+            .map(|&id| self.page_store[id].bufs.iter().map(|b| b.size).sum::<u64>())
+            .sum();
+        let shared_pages = plans
+            .iter()
+            .filter(|p| matches!(p, pages::PagePlan::Hit(_)))
+            .count() as u32;
         let p = Parked {
             len,
-            kv,
             handed,
-            host,
+            resident: false,
             slots: std::mem::take(&mut self.slots),
+            pages: page_ids,
+            page_bytes,
+            shared_pages,
         };
         if handed && let Err(e) = self.rerecord_all() {
             self.unpark_drop(p);
             return Err(e);
         }
         Ok(p)
+    }
+
+    /// Lazy park: the resident half of [`Self::park_with`] — the end checkpoint
+    /// and the slot hand-over happen exactly as in a paged park, but no pages are
+    /// planned, charged or filled: the payload stays in the decoder's planes as
+    /// the sole copy. The entry must be copied out ([`Self::copy_out_resident`])
+    /// before anything else writes the planes for another sequence. A refused end
+    /// checkpoint changes nothing (the slots stay with the decoder).
+    fn park_resident(
+        &mut self,
+        len: u32,
+        seq: &[u32],
+        checkpoint: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Parked> {
+        debug_assert!(seq.len() >= len as usize);
+        checkpoint(self)?;
+        self.checkpoint_trim(len, false);
+        Ok(Parked {
+            len,
+            handed: false,
+            resident: true,
+            slots: std::mem::take(&mut self.slots),
+            pages: vec![],
+            page_bytes: 0,
+            shared_pages: 0,
+        })
+    }
+
+    /// Lazy park: the deferred page work of a resident entry — plan, allocate and
+    /// fill the pages for an already-resident sequence whose cells are still in
+    /// the decoder's planes. Checkpoints are NOT re-taken (they rode along at
+    /// park time) and no host blocks rotate (a lazy park never gave any up).
+    /// On error nothing changes and the entry stays resident.
+    pub(crate) fn copy_out_resident(
+        &mut self,
+        len: u32,
+        seq: &[u32],
+    ) -> Result<(Vec<usize>, u64, u32)> {
+        assert!(len > 0 && seq.len() >= len as usize);
+        let c = self.cache_layout();
+        let n = self.caches.len();
+        let (cells, pooled) = self.parked_cache_layout(len);
+        // Plan against the store index first: hash-hit pages need no new charge.
+        let mut plans = self.plan_pages(len, seq);
+        let hit_bytes: u64 = plans
+            .iter()
+            .map(|p| match p {
+                pages::PagePlan::Hit(id) => self.page_store[*id]
+                    .bufs
+                    .iter()
+                    .map(|b| b.size)
+                    .sum::<u64>(),
+                _ => 0,
+            })
+            .sum();
+        // Hash-hit pages need no new charge. Do not subtract page_free_bytes()
+        // here: cache_room() reclaims free pages itself when short > 0, and
+        // subtracting them hides the real shortfall until store_new_entry fails
+        // one buffer at a time.
+        let need = ((2 * cells + pooled) * n as u64).saturating_sub(hit_bytes);
+        self.cache_room(need, self.park_keep, false)?;
+        let mut page_ids = self.take_pages(len, seq, &mut plans)?;
+        // The same mirror decision a paged park of this length would make.
+        let via_host = c.tiered() && !self.ring_covers(len);
+        let result = (|| {
+            if via_host {
+                self.tier_sync(len)?;
+            }
+            self.fill_pages(&mut page_ids, &mut plans, len, seq, via_host)
+        })();
+        if let Err(e) = result {
+            self.release_page_ids(&page_ids);
+            return Err(e);
+        }
+        let page_bytes: u64 = page_ids
+            .iter()
+            .map(|&id| self.page_store[id].bufs.iter().map(|b| b.size).sum::<u64>())
+            .sum();
+        let shared_pages = plans
+            .iter()
+            .filter(|p| matches!(p, pages::PagePlan::Hit(_)))
+            .count() as u32;
+        Ok((page_ids, page_bytes, shared_pages))
     }
 
     /// Puts a parked sequence back in place of the current one, whose checkpoints are dropped. The
@@ -204,123 +314,34 @@ impl<'g> Decoder<'g> {
         self.unpark_prefix(p, len)
     }
 
-    pub(crate) fn unpark_prefix(&mut self, mut p: Parked, len: u32) -> Result<()> {
+    pub(crate) fn unpark_prefix(&mut self, p: Parked, len: u32) -> Result<()> {
         assert!(len > 0 && len <= p.len);
-        let c = self.cache_layout();
-        let (_, full_pooled) = self.parked_cache_layout(p.len);
-        let (_, pooled) = self.parked_cache_layout(len);
-        assert_eq!(p.kv.len(), self.caches.len());
-        if p.handed {
-            // Handed over (TODO T5): its host blocks take the place of the decoder's, which become
-            // the spare ones. Nothing but the pooled keys is copied; the cells come back into the
-            // ring when the next submission asks for them (`tier_before`).
-            assert!(c.tiered(), "parked by another decoder");
-            assert_eq!(p.kv[0].size, full_pooled, "parked by another decoder");
-            let mut r = Ok(());
-            if !p.host.is_empty() {
-                let old = self.hosts_swap(std::mem::take(&mut p.host));
-                if self.host_spare.is_empty() {
-                    self.host_spare = old;
-                } else {
-                    for b in old {
-                        self.free_cache(b);
-                    }
-                }
-                r = self.rerecord_all();
-            }
-            let r = r.and_then(|_| {
-                self.gpu.once(|r| {
-                    for (dst, src) in self.caches.iter().zip(&p.kv) {
-                        r.copy(src, 0, dst, c.pooled(), pooled);
-                    }
-                })
-            });
-            return self.unparked(p, len, r);
-        }
-        let r = self.restore_packed(&p, len, None);
+        let r = self.restore_pages(&p, len);
         self.unparked(p, len, r)
     }
 
-    /// Every copied park fits in the ring at its original offsets. Restore
-    /// the cells directly instead of copying through a second host buffer.
-    fn restore_packed(&mut self, p: &Parked, len: u32, us: Option<&mut f64>) -> Result<()> {
-        let c = self.cache_layout();
-        let (stride, full_pooled) = self.capacity(p.len);
-        let (cells, pooled) = self.parked_cache_layout(len);
-        assert!(len <= self.kv_hot);
-        assert_eq!(
-            p.kv[0].size,
-            2 * stride + full_pooled,
-            "parked by another decoder"
-        );
-        let result = Self::copy_span(self.gpu, us, |r| {
-            for (dst, src) in self.caches.iter().zip(&p.kv) {
-                r.copy(src, 0, dst, c.k(), cells);
-                r.copy(src, stride, dst, c.v(), cells);
-                r.copy(src, 2 * stride, dst, c.pooled(), pooled);
-            }
-        });
-        if c.tiered() {
-            if result.is_ok() {
-                self.tier_restored_ring(len);
-            } else {
-                self.tier_replaced(0);
-            }
-        }
-        result
+    /// Lazy park: bring a resident entry back without any copy — the decoder's
+    /// planes provably still hold its cells (nothing was written for another
+    /// sequence since the park). Same state transitions as
+    /// [`Self::unpark_prefix`]; the page restore is skipped and there are no
+    /// pages to release.
+    pub(crate) fn unpark_resident(&mut self, p: Parked, len: u32) -> Result<()> {
+        assert!(len > 0 && len <= p.len);
+        debug_assert!(p.resident());
+        self.unparked(p, len, Ok(()))
     }
 
     /// Brings the first `len` positions of a parked sequence back and leaves `p` as it is: for a
     /// request that shares only a prefix with it, so that the rest of the parked sequence can
     /// still be resumed later. `len` must be one of `p`'s checkpoints; the decoder stands there
     /// afterwards (as after [`Decoder::unpark`] + [`Decoder::restore`]) and has no checkpoints of
-    /// its own. A handed-over sequence must hold its blocks. A short branch
-    /// can go straight from these blocks into the destination ring.
-    pub(crate) fn unpark_copy(
-        &mut self,
-        p: &Parked,
-        len: u32,
-        mut us: Option<&mut f64>,
-    ) -> Result<()> {
+    /// its own.
+    pub(crate) fn unpark_copy(&mut self, p: &Parked, len: u32, us: Option<&mut f64>) -> Result<()> {
         assert!(len > 0 && len <= p.len);
-        let c = self.cache_layout();
-        let (_, full_pooled) = self.parked_cache_layout(p.len);
-        let (cells, pooled) = self.parked_cache_layout(len);
-        assert_eq!(p.kv.len(), self.caches.len());
         let s = (p.slots.iter())
             .find(|s| s.len == len)
             .expect("no checkpoint at this length");
-        let r = if p.handed {
-            assert!(c.tiered(), "parked by another decoder");
-            assert_eq!(p.kv[0].size, full_pooled, "parked by another decoder");
-            assert!(
-                !p.host.is_empty(),
-                "the decoder runs on this sequence's blocks"
-            );
-            Self::copy_span(self.gpu, us.as_deref_mut(), |r| {
-                for (i, (dst, src)) in self.caches.iter().zip(&p.kv).enumerate() {
-                    if len <= self.kv_hot {
-                        r.copy(&p.host[i], c.hk(), dst, c.k(), cells);
-                        r.copy(&p.host[i], c.hv(), dst, c.v(), cells);
-                    } else {
-                        r.copy(&p.host[i], c.hk(), &self.hosts[i], c.hk(), cells);
-                        r.copy(&p.host[i], c.hv(), &self.hosts[i], c.hv(), cells);
-                    }
-                    r.copy(src, 0, dst, c.pooled(), pooled);
-                }
-            })
-        } else {
-            self.restore_packed(p, len, us.as_deref_mut())
-        };
-        if p.handed {
-            if r.is_err() {
-                self.tier_replaced(0);
-            } else if len <= self.kv_hot {
-                self.tier_restored_ring(len);
-            } else {
-                self.tier_replaced(len);
-            }
-        }
+        let r = self.restore_pages(p, len);
         // the decoder's own checkpoints belong to the sequence that was replaced
         self.checkpoint_trim(0, true);
         self.commit = 0;
@@ -343,23 +364,12 @@ impl<'g> Decoder<'g> {
 
     /// The end of [`Decoder::unpark`]: `r` = how its copies went.
     fn unparked(&mut self, p: Parked, len: u32, r: Result<()>) -> Result<()> {
-        if p.handed {
-            // The ring will be refilled on the first submission.
-            self.tier_replaced(len);
-        }
         self.checkpoint_trim(0, true);
         self.commit = 0;
         self.step_first = None;
         self.awaiting = 0;
         self.h_src = HSrc::Lost;
-        if !p.handed && self.kv_hot < self.ctx && r.is_ok() && self.packed_spare.is_empty() {
-            self.packed_spare = p.kv;
-            self.packed_prefix = len;
-        } else {
-            for b in p.kv {
-                self.free_cache(b);
-            }
-        }
+        self.release_page_ids(&p.pages);
         self.slots = p.slots;
         // A failed copy can leave a mixture of the two sequences in VRAM.
         self.checkpoint_trim(if r.is_ok() { len } else { 0 }, r.is_err());
@@ -367,19 +377,10 @@ impl<'g> Decoder<'g> {
         r
     }
 
-    /// Releases the memory of a parked sequence that will not come back.
-    /// The host blocks of a handed-over sequence become the spare ones if there are none.
+    /// Releases the memory of a parked sequence that will not come back:
+    /// its pages return to the pool, its checkpoint buffers to the free list.
     pub fn unpark_drop(&mut self, p: Parked) {
-        for b in p.kv {
-            self.free_cache(b);
-        }
-        if self.host_spare.is_empty() {
-            self.host_spare = p.host;
-        } else {
-            for b in p.host {
-                self.free_cache(b);
-            }
-        }
+        self.release_page_ids(&p.pages);
         self.slot_free.extend(p.slots.into_iter().map(|s| s.buf));
         self.trim_free_slots();
     }
@@ -389,5 +390,26 @@ impl<'g> Decoder<'g> {
             let b = self.slot_free.pop().unwrap();
             self.free_cache(b);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_lazy_gate;
+
+    #[test]
+    fn lazy_gate_parsing() {
+        // MOE_PARK_LAZY: on only for "1"/"true" (any case); unset and everything
+        // else off — gate OFF must be an exact no-op.
+        assert!(parse_lazy_gate(Some("1")));
+        assert!(parse_lazy_gate(Some("true")));
+        assert!(parse_lazy_gate(Some("TRUE")));
+        assert!(parse_lazy_gate(Some("True")));
+        assert!(!parse_lazy_gate(None));
+        assert!(!parse_lazy_gate(Some("")));
+        assert!(!parse_lazy_gate(Some("0")));
+        assert!(!parse_lazy_gate(Some("false")));
+        assert!(!parse_lazy_gate(Some("yes")));
+        assert!(!parse_lazy_gate(Some("2")));
     }
 }

@@ -91,6 +91,15 @@ fn start_app(
     if let Some(d) = arg("--device") {
         gpu::select_device(&d);
     }
+    // XT55: --vram-cap-mib pre-caps the raw heap budgets in gpu::memory so every sizing
+    // consumer reproduces a smaller card. Admission's own cap (placement) stays idempotent
+    // on top of it, so the two coexist.
+    if let Some(cap) = arg("--vram-cap-mib") {
+        match cap.parse::<u64>() {
+            Ok(n) if n > 0 => gpu::set_vram_cap(n),
+            _ => die(format!("--vram-cap-mib {cap}: MiB of VRAM to simulate")),
+        }
+    }
     let ctx_class = flags.cache(&mut opt);
     if ctx_class > 262144 && ctx_class as usize > w.cfg.context_train {
         die(format!(
@@ -102,6 +111,14 @@ fn start_app(
     let spec = flags.speculation(&mut opt);
     opt.shutdown = shutdown.clone();
     let resident = flags.resources(&mut opt);
+    // Fork P2.0b: CARDFIT=1 fills geometry gaps (hot, park, host-cache budgets) from card
+    // identity; explicit CLI flags win. Placed after `resources` so its host_cache_budget
+    // survives — resources defaults that field to None when --host-cache-budget is absent.
+    if std::env::var("CARDFIT").as_deref() == Ok("1") {
+        let dev_sel = arg("--device");
+        engine_worker::cardfit::apply(&mut opt, &w, dev_sel.as_deref(), |k| arg(k).is_some())
+            .unwrap_or_else(|e| die(e));
+    }
     if shutdown.load(Ordering::Acquire) {
         return None;
     }
@@ -166,6 +183,7 @@ fn start_app(
     let stopped = app.stopped.clone();
     let eog = app.eog.clone();
     opt.turn_start = app.tok.token_id("<|im_start|>");
+    opt.think_end = app.tok.token_id("</think>");
     opt.system_role = match app.tok.encode("system", false)[..] {
         [id] => Some(id),
         _ => None,

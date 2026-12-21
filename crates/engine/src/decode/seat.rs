@@ -261,8 +261,7 @@ impl<'g> Decoder<'g> {
 
     /// Exchanges everything of a sequence between the decoder's fields and `s`.
     pub(super) fn seat_swap(&mut self, s: &mut Seat<'g>) {
-        // The idle payload is shared across seats.
-        self.packed_prefix = 0;
+        self.seated_pages.clear();
         use std::mem::swap;
         swap(&mut self.states, &mut s.states);
         swap(&mut self.caches, &mut s.caches);

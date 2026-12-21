@@ -103,6 +103,16 @@ impl<'g> Decoder<'g> {
         })
     }
 
+    /// Snapshot of the MoeCache counters for per-round logging; `None` when no cache is configured.
+    pub fn moe_stats(&self) -> Option<crate::moe_cache::MoeCacheStats> {
+        self.moe_cache.as_ref().map(|mc| mc.stats)
+    }
+
+    /// The MoeCache missed-expert IDs since the last call (XT8 locality probe); `None` with no cache.
+    pub fn moe_miss_ids(&self) -> Option<Vec<(u8, u16)>> {
+        self.moe_cache.as_ref().map(|mc| mc.take_miss_ids())
+    }
+
     /// The log's buffer and offset of layer `il` when the window being recorded logs, for
     /// [`Decoder::record_window`].
     pub(super) fn elog_dst(&self, il: usize) -> Option<(&Buffer, u64)> {

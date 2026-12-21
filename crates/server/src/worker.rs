@@ -114,6 +114,10 @@ pub struct GenStats {
     pub prompt_s: f64,
     pub predicted_n: usize,
     pub predicted_s: f64,
+    /// Tokens of the answer spent on reasoning (inside the think block); 0 when
+    /// thinking is off or the close tag never appeared. Feeds
+    /// `usage.completion_tokens_details.reasoning_tokens`.
+    pub reasoning_n: usize,
     /// Drafts offered to the trunk / confirmed by it.
     pub draft_n: usize,
     pub draft_n_accepted: usize,

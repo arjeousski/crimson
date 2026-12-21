@@ -36,6 +36,28 @@ fn selector() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+static VRAM_CAP: OnceLock<u64> = OnceLock::new();
+
+/// Caps the VRAM every later [`crate::Gpu::new`] of this process believes exists
+/// (XT55 `--vram-cap-mib`): [`crate::Gpu::budget`] treats device-heap bytes above
+/// the cap as nonexistent, so load-time sizing (weights spill, pool size)
+/// reproduces a smaller card on a bigger one. First call wins; the env fallback
+/// is `AMD_ENGINE_VRAM_CAP_MIB` (MiB). No cap (or a cap at/above the card) is a no-op.
+pub fn set_vram_cap(mib: u64) {
+    let _ = VRAM_CAP.set(mib << 20);
+}
+
+/// The VRAM cap in bytes, if set by [`set_vram_cap`] or the env fallback.
+pub fn vram_cap() -> Option<u64> {
+    VRAM_CAP.get().copied().or_else(|| {
+        std::env::var("AMD_ENGINE_VRAM_CAP_MIB")
+            .ok()?
+            .parse::<u64>()
+            .ok()
+            .map(|g| g << 20)
+    })
+}
+
 /// One physical device as the Vulkan loader lists it.
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {

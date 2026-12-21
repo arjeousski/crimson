@@ -81,6 +81,12 @@ impl View {
         assert!(r0 + n <= self.rows);
         quant::dequantize_rows(m, &self.t, self.row0 + r0, n)
     }
+
+    /// Dequantise rows `[r0, r0+n)` into `out` (row-major), no allocation.
+    pub fn dequant_rows_into(&self, m: &Model, r0: u64, n: u64, out: &mut [f32]) {
+        assert!(r0 + n <= self.rows);
+        quant::dequantize_rows_into(m, &self.t, self.row0 + r0, n, out);
+    }
     pub fn dequant(&self, m: &Model) -> Vec<f32> {
         self.dequant_rows(m, 0, self.rows)
     }

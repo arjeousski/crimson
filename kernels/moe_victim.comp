@@ -1,0 +1,83 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// XT72 v4 (MOE_DEVICE_CHECK=1): on-device victim selection for the MoE pool.
+// Replicates MoeCache::pick_victim's sampled aged-LFU key (tier, decayed freq,
+// last_used) over the device mirrors: per-slot owner (host-uploaded, packed
+// layer<<16|expert, 0xFFFFFFFF = free), per-expert raw freq + last-touch in the
+// step-tick domain (lazy decay identical to download_freq's host formula),
+// per-slot recency stamps in the mc-tick domain. Slots stamped after
+// tick_start are ineligible (this round's hits/allocs are protected, as on
+// host); picks within one dispatch exclude each other via the output list.
+// Output: out[0] = count, out[1..] = victim slots. Lane 0 only — the pool is
+// ~1k slots, so a single thread's 16-probe sample is noise.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf owner;
+    U32Buf freq;
+    U32Buf last;
+    U32Buf last_used;
+    U32Buf dst;
+    uint n_slots;
+    uint tick_start;
+    uint reg_tick;
+    uint step_tick;
+    uint halflife;
+    uint sample_start;
+    uint n_want;
+} p;
+
+uint eff_freq(uint i) {
+    uint o = p.owner.v[i];
+    if (o == 0xFFFFFFFFu) return 0u;
+    uint fi = ((o >> 16) & 0xFFFFu) * 256u + (o & 0xFFFFu);
+    uint sh = p.halflife == 0u ? 0u : (p.step_tick - p.last.v[fi]) / p.halflife;
+    uint eff = sh >= 32u ? 0u : p.freq.v[fi] >> sh;
+    return eff > 65535u ? 65535u : eff;
+}
+
+bool already_picked(uint i, uint np) {
+    for (uint j = 0u; j < np; j++) {
+        if (p.dst.v[1u + j] == i) return true;
+    }
+    return false;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex != 0u) return;
+    uint want = p.n_want > 32u ? 32u : p.n_want;
+    uint np = 0u;
+    for (uint w = 0u; w < want; w++) {
+        uint bt = 2u, be = 0xFFFFFFFFu, bs = 0xFFFFFFFFu, best = 0u;
+        bool found = false;
+        // Probe space: first the host's 16-slot rotating sample, then (only if
+        // nothing sampled was eligible) the full slot range, host-style.
+        for (uint probe = 0u; probe < 16u + p.n_slots; probe++) {
+            if (probe == 16u && found) break;
+            uint i = probe < 16u ? (p.sample_start + probe * 45u) % p.n_slots
+                                 : probe - 16u;
+            uint stamp = p.last_used.v[i];
+            // Free slots (owner NONE) are never victims: the host allocates
+            // them first via its sequential fill path (legacy loop order).
+            // Precomputing picks before that fill would otherwise select them
+            // (freq 0, stamp 0) and self-evict experts loaded moments earlier
+            // in the same alloc batch. Caller already accounts free slots in
+            // n_want, so only occupied slots are needed here.
+            if (stamp > p.tick_start || already_picked(i, np) || p.owner.v[i] == 0xFFFFFFFFu) continue;
+            uint tier = stamp == p.reg_tick ? 0u : 1u;
+            uint eff = eff_freq(i);
+            if (!found || tier < bt
+                    || (tier == bt && (eff < be || (eff == be && stamp < bs)))) {
+                bt = tier;
+                be = eff;
+                bs = stamp;
+                best = i;
+                found = true;
+            }
+        }
+        if (!found) break;
+        p.dst.v[1u + np] = best;
+        np++;
+    }
+    p.dst.v[0] = np;
+}

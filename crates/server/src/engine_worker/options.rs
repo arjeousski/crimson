@@ -40,6 +40,11 @@ pub struct Options {
     /// Number of parked conversations and their shared byte budget.
     pub park: usize,
     pub park_budget: u64,
+    /// XT81: checkpoints retained per parked conversation (newest first; protected ones
+    /// always kept). Default 8 bounds the worst-case checkpoint bytes per entry (~0.5 GiB)
+    /// so concurrent long sessions fit the host cache and the slot pool stays shared;
+    /// sessions under 64k tokens keep all their checkpoints (the cap is for long entries).
+    pub park_ckpt_keep: usize,
     /// All host KV and checkpoint buffers, including spares and temporary overlap.
     pub host_cache_budget: Option<u64>,
     /// Number of trunk blocks with routed experts in host memory.
@@ -55,6 +60,9 @@ pub struct Options {
     /// a checkpoint is kept ([`super::marks::header_marks`], TODO DC9 / TT1); `None` = unknown.
     pub turn_start: Option<u32>,
     pub system_role: Option<u32>,
+    /// The think-close tag token id: where a generated think block ends, so the answer's
+    /// reasoning-token count can be reported; `None` = unknown.
+    pub think_end: Option<u32>,
 }
 
 impl Options {
@@ -88,6 +96,7 @@ impl Options {
             reserve: 1 << 30,
             park: spec::Config::PARK,
             park_budget: spec::Config::PARK_BUDGET,
+            park_ckpt_keep: 8,
             host_cache_budget: None,
             host_expert_layers: 0,
             placement: Default::default(),
@@ -96,6 +105,7 @@ impl Options {
             vision: None,
             turn_start: None,
             system_role: None,
+            think_end: None,
         }
     }
 }

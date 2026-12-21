@@ -65,6 +65,37 @@ fn every_tensor_type_bit_exact() {
     for (ty, (nt, ne)) in &per_type {
         eprintln!("{ty}: {nt} tensors, {ne} values bit-exact");
     }
+    // IQ4_NL coverage: the hybrid model file carries no IQ4_NL tensor (its PLE
+    // table is BF16 — see CENSUS_NGRAM), so verify the type synthetically
+    // against ggml directly instead of waiving the coverage assert below.
+    if !per_type.contains_key("IQ4_NL") {
+        let tr = unsafe { &*traits(GgmlType::IQ4_NL.id() as i32) };
+        let f = tr.to_float.expect("ggml IQ4_NL to_float");
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        let blocks: Vec<u8> = (0..32 * 18).map(|_| next()).collect();
+        let mut got = vec![0f32; 32 * 32];
+        quant::dequantize(GgmlType::IQ4_NL, &blocks, &mut got);
+        let mut want = vec![0f32; 32 * 32];
+        unsafe {
+            f(
+                blocks.as_ptr() as *const c_void,
+                want.as_mut_ptr(),
+                want.len() as i64,
+            )
+        };
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                a.to_bits() == b.to_bits(),
+                "synthetic IQ4_NL elem {i}: ours {a} ggml {b}"
+            );
+        }
+        eprintln!("IQ4_NL: synthetic block check bit-exact (no IQ4_NL tensor in model file)");
+        per_type.insert("IQ4_NL", (0, got.len()));
+    }
     for ty in [
         "F32", "F16", "BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS", "IQ4_NL",
     ] {

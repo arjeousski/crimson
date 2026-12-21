@@ -7,6 +7,9 @@ use gpu::Gpu;
 #[test]
 #[ignore = "needs the GPU"]
 fn chunk_ab() {
+    if !crate::gpu_test_room() {
+        return;
+    }
     compare(Trial::Gemm);
 }
 
@@ -15,18 +18,27 @@ fn chunk_ab() {
 #[test]
 #[ignore = "needs the GPU"]
 fn gdn_ab() {
+    if !crate::gpu_test_room() {
+        return;
+    }
     compare(Trial::Gdn);
 }
 
 #[test]
 #[ignore = "needs the GPU"]
 fn sort_ab() {
+    if !crate::gpu_test_room() {
+        return;
+    }
     compare(Trial::Sort);
 }
 
 #[test]
 #[ignore = "needs the GPU"]
 fn gu_ab() {
+    if !crate::gpu_test_room() {
+        return;
+    }
     compare(Trial::Gu);
 }
 

@@ -30,6 +30,7 @@ impl<'g> Decoder<'g> {
             },
             mtp_pos: if mtp { len } else { self.mtp_pos },
             buf,
+            drain_val: 0,
         };
         let at = self.slots.partition_point(|x| x.len < len);
         self.slots.insert(at, s);

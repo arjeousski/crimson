@@ -62,12 +62,20 @@ pub fn rows_for_sequence(cfg: &Config, toks: &[u32]) -> Vec<[u64; N_HEADS]> {
 
 /// The gathered embedding of one position: 16 heads × 128 = 2048 floats, head-major (`emb[128 h + j]`).
 pub fn embedding(w: &Weights, rows: &[u64; N_HEADS]) -> Vec<f32> {
-    let d = w.cfg.ple_dim as u64;
-    let mut out = Vec::with_capacity(N_HEADS * d as usize);
-    for &r in rows {
-        out.extend(w.ple_table.dequant_rows(&w.model, r, 1));
-    }
+    let d = w.cfg.ple_dim;
+    let mut out = vec![0.0f32; N_HEADS * d];
+    embedding_into(w, rows, &mut out);
     out
+}
+
+/// Zero-allocation version of [`embedding`], writing `N_HEADS * ple_dim` floats into `out`.
+pub fn embedding_into(w: &Weights, rows: &[u64; N_HEADS], out: &mut [f32]) {
+    let d = w.cfg.ple_dim;
+    assert_eq!(out.len(), N_HEADS * d);
+    for (h, &r) in rows.iter().enumerate() {
+        w.ple_table
+            .dequant_rows_into(&w.model, r, 1, &mut out[h * d..(h + 1) * d]);
+    }
 }
 
 #[cfg(test)]

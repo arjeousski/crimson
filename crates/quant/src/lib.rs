@@ -216,8 +216,19 @@ pub fn dequantize(ty: GgmlType, b: &[u8], y: &mut [f32]) {
 /// Convenience: dequantise rows `[r0, r0 + n)` of a model tensor.
 pub fn dequantize_rows(m: &gguf::Model, t: &gguf::TensorInfo, r0: u64, n: u64) -> Vec<f32> {
     let mut y = vec![0f32; (t.row_len() * n) as usize];
-    dequantize(t.ty, m.rows(t, r0, n), &mut y);
+    dequantize_rows_into(m, t, r0, n, &mut y);
     y
+}
+
+pub fn dequantize_rows_into(
+    m: &gguf::Model,
+    t: &gguf::TensorInfo,
+    r0: u64,
+    n: u64,
+    out: &mut [f32],
+) {
+    assert_eq!(out.len(), (t.row_len() * n) as usize);
+    dequantize(t.ty, m.rows(t, r0, n), out);
 }
 
 #[cfg(test)]

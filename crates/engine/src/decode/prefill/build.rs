@@ -134,7 +134,12 @@ impl Prefill {
     }
 
     /// `hot`: the ring of a tiered K/V cache ([`AttnCache::spec_hot`]), 0 otherwise.
-    pub(in crate::decode) fn new(gpu: &Gpu, ctx: u32, hot: u32) -> Result<Prefill> {
+    pub(in crate::decode) fn new(
+        gpu: &Gpu,
+        ctx: u32,
+        hot: u32,
+        arena: Option<&crate::moe_cache::MoeCache>,
+    ) -> Result<Prefill> {
         if pf_batch() > pf_max() && pf_batch() > chunk::ring_batch(if hot == 0 { ctx } else { hot })
         {
             return Err(gpu::Error::Shader(
@@ -148,7 +153,39 @@ impl Prefill {
         let use_prep = format::check_experiments(pf_max() as u64, split, hot, a.fam_bytes)?;
         let pstep_bytes = rounds_offset(pf_batch()) + 16 * u64::from(pf_batch() / ATT_ROUND);
         let ple_bytes = u64::from(pf_batch()) * 2048 * 4;
-        let buf = crate::pending::buffer(gpu, Heap::Device, bytes)?;
+        // XT28 experiment (`MOE_UNIFY_ARENA=1`): alias the scratch out of the MoeCache pool at a
+        // fixed offset past the single ring slot, so decode-time slots can span the whole pool.
+        let mut arena_alias = false;
+        let buf = match arena
+            .filter(|_| crate::moe_cache::unify_arena() && crate::moe_cache::unify_alias())
+        {
+            Some(mc) => {
+                let (layer_bytes, _) = mc.prefill_ring_info();
+                if mc.pool_size() >= layer_bytes + bytes {
+                    arena_alias = true;
+                    mc.pool_buf().alias(layer_bytes, bytes)
+                } else {
+                    eprintln!(
+                        "MOE_UNIFY_ARENA: pool too small for aliased scratch; falling back to a fresh buffer"
+                    );
+                    gpu.buffer(Heap::Device, bytes)?
+                }
+            }
+            None => gpu.buffer(Heap::Device, bytes)?,
+        };
+        if crate::moe_cache::unify_arena() {
+            eprintln!(
+                "MOE_UNIFY_ARENA: scratch {:.1} MiB @ 0x{:x} (aliased={})",
+                bytes as f64 / (1024.0 * 1024.0),
+                buf.addr,
+                arena_alias
+            );
+        }
+        // XT28 follow-up: the aliased scratch can sit on recycled VRAM, and a few sub-buffers are
+        // read before being fully written. Zero it once at creation (MOE_ZFILL=0 disables).
+        if arena_alias && std::env::var("MOE_ZFILL").ok().as_deref() != Some("0") {
+            gpu.once(|r| r.fill(&buf, 0, bytes, 0))?;
+        }
         let pstep = crate::pending::buffer(gpu, Heap::Bar, pstep_bytes)?;
         let ple_emb = crate::pending::buffer(gpu, Heap::Bar, ple_bytes)?;
         let o = buf.addr;
@@ -291,6 +328,8 @@ impl Prefill {
             } else {
                 grids::delta(gpu)?
             },
+            gdn_prep: k("pf_gdn_prep", kernels::PF_GDN_PREP)?,
+            gdn_scan: k("pf_gdn_scan", kernels::PF_GDN_SCAN)?,
             ple_mix: k("pf_ple_mix", kernels::PF_PLE_MIX)?,
             ple_conv: k("pf_ple_conv", kernels::PF_PLE_CONV)?,
             mtp_in_batch: mtp_batch()
@@ -303,6 +342,9 @@ impl Prefill {
                 .then(|| gpu.kernel("pf_attn_q8", kernels::PF_ATTN_Q8, 32, &[0, hot]))
                 .transpose()?,
             pair: pair::Pair::new(gpu, ctx, hot, a.xn32)?,
+            stage_k: (hot != 0)
+                .then(|| gpu.kernel("pf_stage", kernels::PF_STAGE, 32, &[hot]))
+                .transpose()?,
             attn_f32: !std::env::var("PF_ATTN_WMMA").is_ok_and(|v| v == "1")
                 || std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
             score_mm: match std::env::var("PF_ATTN_SCORE").as_deref() {
@@ -375,7 +417,8 @@ impl Prefill {
                 && !std::env::var("PF_INT2_OFF").is_ok_and(|v| v.split(',').any(|x| x == "dense")),
             moe_mv: std::env::var("PF_MOE_MV").is_ok_and(|v| v == "1")
                 || std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
-            buf: buf.commit(),
+            buf,
+            arena_alias,
             exp_split: split,
             exact: std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
             pstep: pstep.commit(),
@@ -387,4 +430,5 @@ impl Prefill {
             stage_samples: stage_stats::enabled().then_some(0),
         })
     }
+
 }

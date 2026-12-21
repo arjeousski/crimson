@@ -170,35 +170,12 @@ impl Pair {
             .chain(self.stats.into_iter().flat_map(stage_stats::Stats::kernels))
     }
 
-    /// `pf_stage` over the selections of the chunk's `cols` columns (`sel`, column stride
-    /// `TOP_BLOCKS + 4`) into `st`, whose map is empty and count zero.
-    pub(super) fn record_stage(
-        &self,
-        r: &mut Recorder,
-        cache: &AttnCache,
-        ring_end: u32,
-        sel: u64,
-        cols: u32,
-        st: &Stage,
-    ) {
-        r.dispatch(
-            self.stage.as_ref().expect("a tiered cache"),
-            [cols, 1, 1],
-            &StageArgs {
-                ring_end,
-                pad: 0,
-                sel,
-                map: st.map,
-                count: st.count,
-                sk: st.sk,
-                sv: st.sv,
-                kh: cache.hk(),
-                vh: cache.hv(),
-                sel_stride: TOP_BLOCKS + 4,
-                slots: st.slots,
-            },
-        );
+    /// The `pf_stage` kernel of the pair (tiered caches only).
+    pub(super) fn stage_kernel(&self) -> Option<&Kernel> {
+        self.stage.as_ref()
     }
+
+    // `pf_stage` dispatch lives in `record_stage_k` below (XT76): the WMMA path has no pair.
 
     /// The sparse attention of `cols` columns of a round: the selection `sel` / `nsel` (column stride
     /// `TOP_BLOCKS + 4`) and the queries `q` [cols][4096] → `part` [cols][16][PARTIALS][258]. `uni` is
@@ -318,6 +295,35 @@ impl Pair {
             r.section(attn.name);
         }
     }
+}
+
+/// `pf_stage` dispatch with an explicit kernel (XT76): the WMMA path has no `Pair` to carry it.
+pub(super) fn record_stage_k(
+    r: &mut Recorder,
+    k: &Kernel,
+    cache: &AttnCache,
+    ring_end: u32,
+    sel: u64,
+    cols: u32,
+    st: &Stage,
+) {
+    r.dispatch(
+        k,
+        [cols, 1, 1],
+        &StageArgs {
+            ring_end,
+            pad: 0,
+            sel,
+            map: st.map,
+            count: st.count,
+            sk: st.sk,
+            sv: st.sv,
+            kh: cache.hk(),
+            vh: cache.hv(),
+            sel_stride: TOP_BLOCKS + 4,
+            slots: st.slots,
+        },
+    );
 }
 
 #[test]

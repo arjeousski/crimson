@@ -25,12 +25,12 @@ pub const SLOTS_MIN: u32 = 4 * TOP_BLOCKS;
 
 /// Slots per cache for a context of `ctx` cells whose planes on the card hold `hot` cells (`hot` = 0:
 /// the default ring is meant): `KV_SLOTS=n` (a power of two ≥ [`SLOTS_MIN`], or 0 for none), else 4,096
-/// above 131072 (8 × the selection: T0's traces miss ≈ 10 % of the cold blocks there, first in first
+/// above 65536 (8 × the selection: T0's traces miss ≈ 10 % of the cold blocks there, first in first
 /// out as well as least recently used) and none for an untiered cache.
 pub fn kv_slots(ctx: u32, hot: u32) -> u32 {
     let n = match std::env::var("KV_SLOTS") {
         Ok(v) => v.parse().expect("KV_SLOTS: blocks"),
-        Err(_) if ctx > 131072 => 4096,
+        Err(_) if ctx > 65536 => 4096,
         Err(_) => 0,
     };
     if n == 0 || (hot != 0 && hot >= ctx) {
@@ -63,13 +63,23 @@ struct PromoteArgs {
 unsafe impl Args for PromoteArgs {}
 
 impl AttnCache {
-    /// Bytes of the slot block of a cache with `slots` slots (0 for none).
-    pub fn slot_bytes(ctx: u32, q8: bool, slots: u32) -> u64 {
+    /// Bytes of the header (hand, map, owner) of a slot cache with `slots` slots (0 for none).
+    pub fn slot_head_bytes(ctx: u32, slots: u32) -> u64 {
         if slots == 0 {
             return 0;
         }
-        let planes = 2 * slots as u64 * 4 * Self::cell_bytes(q8);
-        (16 + ctx as u64 + slots as u64 * 4).next_multiple_of(256) + planes
+        (16 + ctx as u64 + slots as u64 * 4).next_multiple_of(256)
+    }
+    /// Bytes of the K and V slot planes of a cache with `slots` slots (0 for none).
+    pub fn slot_planes_bytes(q8: bool, slots: u32) -> u64 {
+        if slots == 0 {
+            return 0;
+        }
+        2 * slots as u64 * 4 * Self::cell_bytes(q8)
+    }
+    /// Bytes of the slot block of a cache with `slots` slots (0 for none).
+    pub fn slot_bytes(ctx: u32, q8: bool, slots: u32) -> u64 {
+        Self::slot_head_bytes(ctx, slots) + Self::slot_planes_bytes(q8, slots)
     }
     pub fn s_hand(&self) -> u64 {
         self.slot
@@ -82,10 +92,14 @@ impl AttnCache {
     }
     /// Bytes of hand, map and owner: what an empty slot cache is filled over.
     pub fn s_head_bytes(&self) -> u64 {
-        (16 + self.ctx as u64 + self.slots as u64 * 4).next_multiple_of(256)
+        Self::slot_head_bytes(self.ctx, self.slots)
     }
     pub fn s_k(&self) -> u64 {
-        self.slot + self.s_head_bytes()
+        if self.slot_planes != 0 {
+            self.slot_planes
+        } else {
+            self.slot + self.s_head_bytes()
+        }
     }
     pub fn s_v(&self) -> u64 {
         self.s_k() + self.slots as u64 * 4 * Self::cell_bytes(self.q8)

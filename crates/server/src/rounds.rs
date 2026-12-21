@@ -82,15 +82,22 @@ pub fn write_tokens(path: &Path, prompt_n: usize, seed: u32, ids: &[u32]) {
 }
 
 /// One JSON line per round of `g`: request time (Unix seconds), prompt length, seed, then the
-/// fields of [`spec::RoundLog`]. Write errors are reported once per request and otherwise ignored.
-pub fn write_rounds(f: &mut impl std::io::Write, prompt: &[u32], seed: u32, g: &spec::Generated) {
+/// fields of [`spec::RoundLog`]. The first line also carries the request-end shelf snapshot
+/// (`cm`, XT80) when present. Write errors are reported once per request and otherwise ignored.
+pub fn write_rounds(
+    f: &mut impl std::io::Write,
+    prompt: &[u32],
+    seed: u32,
+    g: &spec::Generated,
+    cm: Option<&spec::CacheMemory>,
+) {
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
     let r3 = |x: f32| (x as f64 * 1e3).round() / 1e3;
     let mut r = Ok(());
-    for l in &g.stats.log {
-        let line = serde_json::json!({
+    for (i, l) in g.stats.log.iter().enumerate() {
+        let mut line = serde_json::json!({
             "t": (t * 1e3).round() / 1e3, "prompt_n": prompt.len(), "seed": seed,
             "pos": l.pos, "source": l.source.as_str(),
             "drafted": l.drafted, "verified": l.verified, "accepted": l.accepted,
@@ -98,7 +105,30 @@ pub fn write_rounds(f: &mut impl std::io::Write, prompt: &[u32], seed: u32, g: &
             "margins": l.margins.iter().map(|&m| (m as f64 * 1e4).round() / 1e4).collect::<Vec<_>>(),
             "short_miss": l.short_miss,
             "draft_ms": r3(l.draft_ms), "verify_ms": r3(l.verify_ms), "round_ms": r3(l.round_ms),
+            "moe_misses": l.moe_misses, "moe_miss_runs": l.moe_miss_runs,
+            "moe_dma_bytes": l.moe_dma_bytes, "moe_dma_ms": r3(l.moe_dma_ms),
+            "moe_miss_ids": l.moe_miss_ids,
         });
+        if i == 0 {
+            // XT80 follow-up: resume depth per request (replay = prompt_n - reused is
+            // the re-processed suffix; prompt_ms prices it). Generation rounds alone
+            // cannot show this, which hid eviction-driven re-prefills.
+            line["prompt_ms"] = r3((g.stats.prompt_s * 1e3) as f32).into();
+            line["reused"] = g.stats.reused.into();
+            line["prefix"] = g.stats.prefix.into();
+            if let Some(cm) = cm {
+                line["shelf_bytes"] = (cm.parked_payload_bytes + cm.parked_token_bytes).into();
+                line["parked_plane_bytes"] = cm.parked_plane_bytes.into();
+                line["spare_kv_bytes"] = cm.buffers.spare_kv_bytes.into();
+                line["host_total_bytes"] = cm.buffers.total_bytes.into();
+                line["host_peak_bytes"] = cm.buffers.peak_bytes.into();
+                line["page_hits"] = cm.buffers.page_hits.into();
+                line["page_copies"] = cm.buffers.page_copies.into();
+                line["page_skips"] = cm.buffers.page_skips.into();
+                line["page_branch_skips"] = cm.buffers.page_branch_skips.into();
+                line["page_shared_traversals"] = cm.buffers.page_shared_traversals.into();
+            }
+        }
         r = r.and_then(|_| writeln!(f, "{line}"));
     }
     if let Err(e) = r.and_then(|_| f.flush()) {

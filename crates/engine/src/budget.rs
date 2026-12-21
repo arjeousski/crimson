@@ -1,7 +1,7 @@
 //! Pre-upload admission. One snapshot per physical heap. No Vulkan operations in choose().
 use crate::{attn, decode, weights};
 use gguf::Model;
-use gpu::{Gpu, Heap, HeapBudget};
+use gpu::{Gpu, Heap, HeapBudget, device_keep};
 use weights::{Plan, SpillOrder};
 
 /// Allow for driver allocations and page rounding beyond the logical buffers.
@@ -297,14 +297,19 @@ impl Admission {
 }
 
 impl Cost {
-    /// Device bytes beyond the weights. BAR shares the heap only with full ReBAR.
-    pub fn device_reserve(&self, shared: bool) -> Result<u64, String> {
+    /// Device bytes beyond the weights. Fork merged-heap gate (restored
+    /// 2026-12-12 after the combined check caused a decode regression): on a
+    /// shared BAR/device heap the model's BAR-resident tensors draw on the same
+    /// physical bytes the device plan is fitted against, but the MoE pool sizes
+    /// from live free at load (MoeCache::new) and absorbs them; charging them here
+    /// as well double-counts and tips one extra layer to host vs the tuned serving
+    /// geometry ({15,19,20,24} at hot 65536). DRIVER_SLACK is dropped for the same
+    /// reason: DEVICE_KEEP carries the driver margin. The gate is heap-layout
+    /// independent, so `shared` is accepted for API compatibility but unused; the
+    /// overflow guard lives in price()'s checked_add.
+    pub fn device_reserve(&self, _shared: bool) -> Result<u64, String> {
         let local = self.decoder + self.prefill + self.vision_device + self.keep.bytes();
-        local
-            .max(self.reserve)
-            .checked_add(if shared { self.bar } else { 0 })
-            .and_then(|v| v.checked_add(DRIVER_SLACK))
-            .ok_or("device size overflow".into())
+        Ok(local.max(self.reserve))
     }
 
     fn price(&self, p: Plan, layers: Vec<usize>, s: &Snapshot) -> Result<Admission, String> {
@@ -313,8 +318,7 @@ impl Cost {
         let reserve = self.device_reserve(shared)?;
         let device = p
             .bytes(Heap::Device)
-            .checked_add(if shared { p.bytes(Heap::Bar) } else { 0 })
-            .and_then(|n| n.checked_add(reserve))
+            .checked_add(reserve)
             .ok_or("device size overflow")?;
         let staging = 2 * weights::STAGING;
         let host_weights = p.bytes(Heap::Host);
@@ -365,6 +369,225 @@ impl Cost {
             system,
             cost,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fork Budgets system (XT58) -- static load-time VRAM partition + derived budgets.
+// ---------------------------------------------------------------------------
+
+// One place computes every load-time partition the loader and MoE pool consume,
+// instead of each re-deriving its slice from the live heap (the drift that
+// produced the bar_shared and hot-ring merge bugs). Sized once from
+// `(ctx, hot, q8, seqs)`:
+// - `kv_bytes`: hot ring + pooled keys + slot headers, x11 caches (10 trunk + 1 MTP), per resident seat
+// - `pf_bytes`: prefill scratch plan (passed in: it lives in `decode`)
+// - `moe_target`: MoE pool target (`MOE_TARGET_MIB`, floored at slot planes + 840 MiB)
+// - `fixed_bytes`: fixed decoder buffers (167 MiB, see `FIXED_BYTES`)
+// - `keep`: resolved device keep (`gpu::device_keep()`, default `DEVICE_KEEP`)
+//
+// Active role: admission (`choose_serving`/`price`, above) is the serving path
+// under `--auto-host-experts`. `Budgets` feeds it two ways -- `total()` becomes
+// the loader reserve floor (`placement.rs`: `reserve = max(user, total())`) and
+// `pool_avail` sizes `MoeCache`. `weight_budget`/`load_experts` are the legacy
+// fit-gate, now reachable only from examples/tests (serving never calls
+// `weights::load`). XT55 `--vram-cap-mib` applies underneath in `gpu::budget()`.
+//
+// Relation to `Runtime::cost()`/`Cost`: both derive KV/slots/prefill from the
+// same attn primitives (`seq_slots`, `bytes_hot`) but compose them differently
+// on purpose -- `Cost.kv` is the ring only, `kv_bytes` adds slot headers. Kept
+// separate because folding one composition into the other would move admission's
+// spill decision (a behaviour change), not merely tidy the arithmetic.
+
+/// Fixed decoder buffers reserved at load, summed from the allocation sites
+/// at serving geometry (ctx 262144, vision on, default shortlist): decode
+/// scratch arena ~2.7 MiB + verify-window scratch ~10.8 + GDN states
+/// 30 x 2,195,456 B = 62.8 + GDN/PLE commit stores ~7.7 + draft shortlist
+/// ~78.8 + step/mrope BAR ~4.1 = ~167 MiB. (The pre-XT58 estimate was
+/// 175 MiB. This term feeds only the loader reserve via `total()`; pool
+/// sizing reads live free heap via `pool_avail` and does not consume it.)
+/// Checkpoint slots are host buffers and are not counted here.
+pub const FIXED_BYTES: u64 = 167 << 20;
+
+/// The `MOE_TARGET_MIB` env knob (MiB, default 900), read like the other knobs.
+pub fn moe_target_mib() -> u64 {
+    std::env::var("MOE_TARGET_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(900)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Budgets {
+    /// KV slot blocks per cache, per seat (0 = untiered); reported by the load log line.
+    pub slots: u32,
+    pub kv_bytes: u64,
+    pub pf_bytes: u64,
+    /// Per-seat slot plane bytes (×11 caches); the moe_target floor covers all seats.
+    pub slot_planes_bytes: u64,
+    pub moe_target: u64,
+    pub fixed_bytes: u64,
+    pub keep: u64,
+}
+
+impl Budgets {
+    /// The load-time partition for one configuration. `seqs` is the resident-sequence
+    /// count (`--seqs`): each seat allocates its own ring at the per-seat `(ctx, hot)`
+    /// the caller passes (auto mode divides them via `seq_room`; an explicit `--kv-hot`
+    /// is used verbatim per seat), so the KV partition scales by `seqs`. An extra
+    /// seat's own GDN state/store arenas (~70-80 MiB, `seat_new`) are not counted and
+    /// remain within the `keep` margin. `moe_target_mib` is the `MOE_TARGET_MIB` value
+    /// in MiB (see [`moe_target_mib`]).
+    pub fn compute(
+        ctx: u32,
+        hot: u32,
+        q8: bool,
+        pf_bytes: u64,
+        seqs: usize,
+        moe_target_mib: u64,
+    ) -> Self {
+        let slots = if hot < ctx {
+            crate::attn::seq_slots(ctx, hot, seqs)
+        } else {
+            0
+        };
+        let slot_head_bytes = if slots != 0 {
+            crate::attn::AttnCache::slot_head_bytes(ctx, slots) * 11
+        } else {
+            0
+        };
+        let slot_planes_bytes = if slots != 0 {
+            crate::attn::AttnCache::slot_planes_bytes(q8, slots).next_multiple_of(256) * 11
+        } else {
+            0
+        };
+        let kv_bytes = seqs.max(1) as u64
+            * (crate::attn::AttnCache::bytes_hot(ctx, q8, hot) * 11 + slot_head_bytes);
+        // XT29 C/E experiment: MOE_TARGET_MIB raises the MoeCache target. With KV_HOT
+        // shrunk, raising it by the freed bytes keeps the reserve (and the spill set)
+        // constant while the pool grows; alone it spills one more layer (zero-sum
+        // reshuffle). Inert by default. The slot-planes floor scales with seats.
+        let moe_target =
+            (moe_target_mib << 20).max(slot_planes_bytes * seqs.max(1) as u64 + (840 << 20));
+        Self {
+            slots,
+            kv_bytes,
+            pf_bytes,
+            slot_planes_bytes,
+            moe_target,
+            fixed_bytes: FIXED_BYTES,
+            keep: device_keep(),
+        }
+    }
+
+    /// Everything except the weights themselves and the pool's own growth beyond
+    /// the target: what the loader must keep free above the weights placement.
+    pub fn total(&self) -> u64 {
+        self.kv_bytes + self.pf_bytes + self.fixed_bytes + self.moe_target + self.keep
+    }
+}
+
+/// Device bytes available for the weights plan: live free minus the full reserve
+/// and the BAR bytes that share the device heap.
+pub fn weight_budget(gpu: &Gpu, reserve_total: u64, bar_shared_bytes: u64) -> gpu::Result<u64> {
+    Ok(gpu
+        .budget(Heap::Device)?
+        .free()
+        .saturating_sub(reserve_total + bar_shared_bytes))
+}
+
+/// Bytes available to the MoE pool after the prefill-scratch head reserve and
+/// `DEVICE_KEEP` — `MoeCache::new`'s sizing input, computed once here.
+pub fn pool_avail(gpu: &Gpu, head_reserve: u64) -> gpu::Result<u64> {
+    Ok(gpu
+        .budget(Heap::Device)?
+        .free()
+        .saturating_sub(head_reserve + device_keep()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_is_the_partition_sum() {
+        let b = Budgets::compute(262144, 65536, true, 419 << 20, 1, 900);
+        assert_eq!(
+            b.total(),
+            b.kv_bytes + b.pf_bytes + b.fixed_bytes + b.moe_target + b.keep
+        );
+        assert_eq!(b.keep, device_keep());
+        assert_eq!(b.fixed_bytes, FIXED_BYTES);
+        assert_eq!(b.pf_bytes, 419 << 20);
+    }
+
+    #[test]
+    fn moe_target_has_planes_floor() {
+        let b = Budgets::compute(262144, 65536, true, 0, 1, 1);
+        assert!(b.moe_target >= b.slot_planes_bytes + (840 << 20));
+        assert!(b.moe_target >= 900 << 20 || b.slot_planes_bytes + (840 << 20) < 900 << 20);
+    }
+
+    #[test]
+    fn untiered_ctx_has_no_slot_planes() {
+        let b = Budgets::compute(65536, 65536, true, 0, 1, 900);
+        assert_eq!(b.slot_planes_bytes, 0);
+        assert_eq!(b.moe_target, 900 << 20);
+    }
+
+    #[test]
+    fn tiered_ring_grows_with_hot() {
+        let small = Budgets::compute(262144, 65536, true, 0, 1, 900);
+        let big = Budgets::compute(262144, 131072, true, 0, 1, 900);
+        assert!(small.slots > 0);
+        assert!(big.kv_bytes > small.kv_bytes);
+        assert!(big.total() > small.total());
+    }
+
+    #[test]
+    fn q8_ring_is_smaller_than_f16() {
+        let q8 = Budgets::compute(262144, 65536, true, 0, 1, 900);
+        let f16 = Budgets::compute(262144, 65536, false, 0, 1, 900);
+        assert!(q8.kv_bytes < f16.kv_bytes);
+    }
+
+    #[test]
+    fn seqs_one_is_the_single_seat_partition() {
+        // seqs=1 must stay byte-identical to the pre-seqs accounting.
+        let b = Budgets::compute(262144, 65536, true, 0, 1, 900);
+        assert_eq!(b.slots, crate::attn::kv_slots(262144, 65536));
+        assert_eq!(
+            b.kv_bytes,
+            crate::attn::AttnCache::bytes_hot(262144, true, 65536) * 11
+                + crate::attn::AttnCache::slot_head_bytes(262144, b.slots) * 11
+        );
+    }
+
+    #[test]
+    fn seqs_two_charges_each_seat() {
+        // Auto mode hands each seat its own ring (seq_room) and a per-seat slot
+        // share; the decoder allocates both per seat (set_hot in decode/build.rs).
+        let one = Budgets::compute(262144, 41984, true, 0, 1, 900);
+        let two = Budgets::compute(262144, 41984, true, 0, 2, 900);
+        assert_eq!(two.slots, crate::attn::seq_slots(262144, 41984, 2));
+        assert!(two.slots < one.slots);
+        let seat = crate::attn::AttnCache::bytes_hot(262144, true, 41984) * 11
+            + crate::attn::AttnCache::slot_head_bytes(262144, two.slots) * 11;
+        assert_eq!(two.kv_bytes, 2 * seat);
+        assert!(two.kv_bytes > one.kv_bytes);
+        // The MOE_TARGET_MIB floor covers every seat's slot planes.
+        assert!(two.moe_target >= two.slot_planes_bytes * 2 + (840 << 20));
+    }
+
+    #[test]
+    fn untiered_seqs_two_divides_the_context() {
+        // Each seat keeps the whole untiered context as its ring; both are charged.
+        let b = Budgets::compute(131072, 131072, true, 0, 2, 900);
+        assert_eq!(b.slots, 0);
+        assert_eq!(
+            b.kv_bytes,
+            2 * crate::attn::AttnCache::bytes_hot(131072, true, 131072) * 11
+        );
     }
 }
 

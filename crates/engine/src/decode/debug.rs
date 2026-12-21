@@ -163,6 +163,8 @@ impl<'g> Decoder<'g> {
         self.cmd_mtp = None;
         self.cmd_win = [None, None, None, None];
         self.cmd_winq = [None, None, None, None];
+        self.cmd_win_split = [None, None, None, None];
+        self.cmd_winq_split = [None, None, None, None];
         if let Some(wide) = &mut self.wide {
             wide.invalidate();
         }
@@ -254,16 +256,40 @@ impl<'g> Decoder<'g> {
 
     /// (dispatches, barriers) of the recorded verify window of `cols` columns, if it was recorded.
     pub fn window_launches(&self, cols: usize) -> Option<(usize, usize)> {
-        let c = if cols > MAX_COLS {
-            self.wide
+        if cols > MAX_COLS {
+            let c = self
+                .wide
                 .as_ref()?
                 .windows
                 .get(cols - MAX_COLS - 1)?
-                .as_ref()?
-        } else {
-            &self.cmd_win.get(cols.checked_sub(1)?)?.as_ref()?.0
-        };
-        Some((c.dispatches(), c.barriers()))
+                .as_ref()?;
+            return Some((c.dispatches(), c.barriers()));
+        }
+        if let Some((c, _)) = self.cmd_win.get(cols.checked_sub(1)?)?.as_ref() {
+            return Some((c.dispatches(), c.barriers()));
+        }
+        // With a MoE cache the window records as split chunks (window.rs): sum over them.
+        let (split, _) = self.cmd_win_split.get(cols.checked_sub(1)?)?.as_ref()?;
+        Some((
+            split.chunks.iter().map(|c| c.dispatches()).sum(),
+            split.chunks.iter().map(|c| c.barriers()).sum(),
+        ))
+    }
+    /// Enables host-side phase timers of the verify window path: `tier_before`, the per-layer expert
+    /// `ensure`s and the per-chunk `gpu.run`s. Off by default; `round_profile` reads them with
+    /// [`Decoder::phase_us`].
+    pub fn set_phases(&mut self, on: bool) {
+        self.phases_on = on;
+        if on {
+            self.ph_tier.clear();
+            self.ph_ensure.clear();
+            self.ph_run.clear();
+        }
+    }
+
+    /// (tier_before, ensure, chunk runs) host µs per call, in call order.
+    pub fn phase_us(&self) -> (&[f64], &[f64], &[f64]) {
+        (&self.ph_tier, &self.ph_ensure, &self.ph_run)
     }
 }
 

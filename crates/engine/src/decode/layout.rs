@@ -2,6 +2,12 @@
 
 /// Step-buffer layout (bytes).
 pub const STEP_PLE: u64 = 256;
+/// XT74: round tick (u32 word 8) incremented once per step/window call; the
+/// `moe_check` kernel reads it for lazy freq decay (age = tick − last_touch).
+pub const STEP_TICK: u64 = 32;
+/// XT72 v3: moe_cache tick mirror (u32 word 9), advanced once per step/window call
+/// under `MOE_DEVICE_CHECK=1`; the `moe_check` kernel stamps `dev_last_used` with it.
+pub const STEP_MC_TICK: u64 = 36;
 pub const STEP_PARAMS: u64 = STEP_PLE + 2048 * 4;
 pub const STEP_OUT: u64 = STEP_PARAMS + 512;
 pub const STEP_BYTES: u64 = 128 << 10;

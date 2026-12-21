@@ -32,6 +32,8 @@ pub struct Recorder<'g> {
     pub(crate) n_dispatch: usize,
     pub(crate) n_barrier: usize,
     pub(crate) span: bool,
+    /// DMA ledger category for copies recorded on this recorder (XT39); default [`DmaCat::Other`].
+    pub cat: crate::dma::DmaCat,
     pub(crate) sections: bool,
 }
 
@@ -211,6 +213,11 @@ impl<'g> Recorder<'g> {
     ) -> u64 {
         src.check("copy source", src_off, size);
         dst.check("copy destination", dst_off, size);
+        // XT39 ledger: PCIe DMA only — exactly one side in host memory (GTT). Device<->Bar is
+        // intra-card copy-engine traffic and stays out of the ledger.
+        if (src.heap == crate::Heap::Host) != (dst.heap == crate::Heap::Host) {
+            crate::dma::dma_note(self.cat, size);
+        }
         let region = vk::BufferCopy {
             src_offset: src.offset + src_off,
             dst_offset: dst.offset + dst_off,
@@ -230,6 +237,48 @@ impl<'g> Recorder<'g> {
         }
         self.after("copy");
         region.size
+    }
+
+    /// Raw-handle copy; no heap info available, so counted unconditionally — every current user
+    /// is a genuine host->device expert-weight transfer (XT39 ledger).
+    pub fn copy_raw(
+        &mut self,
+        src: vk::Buffer,
+        src_off: u64,
+        dst: vk::Buffer,
+        dst_off: u64,
+        size: u64,
+    ) {
+        crate::dma::dma_note(self.cat, size);
+        self.copy_raw_at(src, src_off, dst, dst_off, size);
+    }
+
+    fn copy_raw_at(
+        &mut self,
+        src: vk::Buffer,
+        src_off: u64,
+        dst: vk::Buffer,
+        dst_off: u64,
+        size: u64,
+    ) {
+        let region = vk::BufferCopy {
+            src_offset: src_off,
+            dst_offset: dst_off,
+            size,
+        };
+        unsafe {
+            self.gpu
+                .device
+                .cmd_copy_buffer(self.cb, src, dst, &[region])
+        };
+        #[cfg(feature = "transfer-profile")]
+        self.copies.add(src.heap, dst.heap, size);
+        if self.timed
+            && let Some(rf) = self.rf.as_mut()
+        {
+            rf.operation("copy", None, [0; 3], size);
+        }
+        self.after("copy");
     }
 
     /// Fills `size` bytes (multiple of 4) at `offset` with the 32-bit pattern `value`; the range must
@@ -275,6 +324,7 @@ impl<'g> Recorder<'g> {
             copies: self.copies,
             n_dispatch: self.n_dispatch,
             n_barrier: self.n_barrier,
+            submitted: std::sync::atomic::AtomicBool::new(false),
         };
         if cmd.rf.is_some() {
             check_query_budget(cmd.labels.len())?;
@@ -295,6 +345,9 @@ pub struct Commands<'g> {
     pub(crate) rf: Option<Box<roofline::Trace>>,
     pub(crate) n_dispatch: usize,
     pub(crate) n_barrier: usize,
+    /// Set by [`Gpu::submit_async`] once the buffer is in flight without a fence;
+    /// [`Drop`] then waits for device idle before returning it to the pool (XT53).
+    pub(crate) submitted: std::sync::atomic::AtomicBool,
 }
 
 impl Commands<'_> {
@@ -310,6 +363,17 @@ impl Commands<'_> {
 
 impl Drop for Commands<'_> {
     fn drop(&mut self) {
+        if self.submitted.load(std::sync::atomic::Ordering::Acquire) {
+            // XT53: submitted via `submit_async` and dropped before the caller awaited
+            // the signal — the buffer may still be executing. Wait for the device so the
+            // pool cannot hand it to a recording that would overwrite in-flight work (the
+            // XT52 route-B device-lost class). Device-idle rather than a stored semaphore
+            // wait: the caller may already have destroyed the signal by drop time. This
+            // turns silent corruption into an observable stall on the misuse path.
+            unsafe {
+                let _ = self.gpu.device.device_wait_idle();
+            }
+        }
         unsafe {
             self.gpu
                 .device

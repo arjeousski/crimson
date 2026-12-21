@@ -364,7 +364,6 @@ impl Decoder<'_> {
         }
         self.slot_top[tier::TRUNK] = 0;
         self.tier[tier::TRUNK] = tier::Tier::mirrored(n, self.kv_hot);
-        self.packed_prefix = 0;
         self.clear_sweep();
         #[cfg(feature = "kv-replay")]
         cancel_marker("complete", w);

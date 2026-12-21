@@ -26,6 +26,26 @@ pub(crate) struct RouteArgs {
 }
 unsafe impl Args for RouteArgs {}
 
+/// XT71 `moe_check` push constants: routing ids, on-device slot map (slot+1, 0 = absent),
+/// on-device freq counters, last-touch ticks, step-buffer tick source, per-slot recency
+/// stamps (XT72 v3), miss buffer ([count, unique, miss ids…]), layer, id count, freq
+/// half-life in rounds (0 = no decay).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct CheckArgs {
+    pub(crate) ids: u64,
+    pub(crate) map: u64,
+    pub(crate) freq: u64,
+    pub(crate) last: u64,
+    pub(crate) tick: u64,
+    pub(crate) last_used: u64,
+    pub(crate) miss: u64,
+    pub(crate) layer: u32,
+    pub(crate) n: u32,
+    pub(crate) halflife: u32,
+}
+unsafe impl Args for CheckArgs {}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct SwigluArgs {
@@ -183,6 +203,8 @@ pub struct MoeKernels {
     /// `swiglu` writing f16 tiles for the prefill GEMM (`swiglu_pack16.comp`, TODO F11).
     pub(crate) swiglu_pack: Kernel,
     pub(crate) combine: Kernel,
+    /// XT71 device-side residency check (see `kernels/moe_check.comp`).
+    pub(crate) check: Kernel,
 }
 
 impl MoeKernels {
@@ -194,6 +216,7 @@ impl MoeKernels {
             swiglu: gpu.kernel("swiglu", kernels::SWIGLU, 32, &[])?,
             swiglu_pack: gpu.kernel("swiglu_pack16", kernels::SWIGLU_PACK16, 32, &[])?,
             combine: gpu.kernel("moe_combine", kernels::MOE_COMBINE, 32, &[])?,
+            check: gpu.kernel("moe_check", kernels::MOE_CHECK, 32, &[])?,
         })
     }
 
@@ -345,6 +368,164 @@ impl MoeKernels {
         }
         r.barrier();
         // 6. weighted sum + gated shared expert
+        r.dispatch(
+            &self.combine,
+            [8, cols, 1],
+            &CombineArgs {
+                ys: s.ys,
+                wts: s.wts,
+                sh: s.sy,
+                sg: s.sgate,
+                out,
+                sg_stride: 1,
+                pad: 0,
+                map: 0,
+            },
+        );
+    }
+
+    /// First half of a split MoE block (for cached/spilled layers): router, `moe_route`, and the
+    /// entire shared expert (`sh_gate`, `sh_up`, `sh_gate_inp`, `swiglu`, `sh_down`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_route_and_shared(
+        &self,
+        r: &mut Recorder<'_>,
+        mv: &MatVec,
+        w: &MoeW,
+        s: &MoeScratch,
+        x: u64,
+        cols: u32,
+        routed: bool,
+        shared: bool,
+    ) {
+        assert!((1..=4).contains(&cols), "1..=4 columns");
+        let one = |r: &mut Recorder<'_>, m: &Mat, k: u64, rows: u32, x: u64, y: u64| {
+            mv.record_batch(
+                r,
+                m.ty,
+                m.addr,
+                k,
+                rows,
+                x,
+                y,
+                &Batch::cols(cols, k as u32, rows),
+            )
+        };
+        if routed {
+            one(r, &w.router, 2048, 256, x, s.logits);
+        }
+        if shared {
+            one(r, &w.sh_gate, 2048, FF, x, s.sg);
+            one(r, &w.sh_up, 2048, FF, x, s.su);
+            one(r, &w.sh_gate_inp, 2048, 1, x, s.sgate);
+        }
+        r.barrier();
+        if routed {
+            r.dispatch(
+                &self.route,
+                [cols, 1, 1],
+                &RouteArgs {
+                    logits: s.logits,
+                    ids: s.ids,
+                    wts: s.wts,
+                },
+            );
+        }
+        if shared {
+            self.swiglu(r, s.sg, s.su, s.sh, cols * FF);
+            r.barrier();
+            one(r, &w.sh_down, FF as u64, 2048, s.sh, s.sy);
+        }
+        r.barrier();
+    }
+
+    /// XT71: device-side residency check over the just-routed `ids` (one workgroup):
+    /// counts freq by atomic add and appends absent experts to the host-visible miss
+    /// buffer. Caller barriers after `record_route_and_shared` (needs ids written).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_check(
+        &self,
+        r: &mut Recorder<'_>,
+        ids: u64,
+        map: u64,
+        freq: u64,
+        last: u64,
+        tick: u64,
+        last_used: u64,
+        miss: u64,
+        layer: u32,
+        n: u32,
+        halflife: u32,
+    ) {
+        assert!((1..=32).contains(&n), "check ids 1..=32");
+        r.dispatch(
+            &self.check,
+            [1, 1, 1],
+            &CheckArgs {
+                ids,
+                map,
+                freq,
+                last,
+                tick,
+                last_used,
+                miss,
+                layer,
+                n,
+                halflife,
+            },
+        );
+    }
+
+    /// Second half of a split MoE block: routed `gate`/`up`/`swiglu`/`down` + `moe_combine`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_routed_and_combine(
+        &self,
+        r: &mut Recorder<'_>,
+        mv: &MatVec,
+        w: &MoeW,
+        s: &MoeScratch,
+        x: u64,
+        out: u64,
+        cols: u32,
+        routed: bool,
+    ) {
+        assert!((1..=4).contains(&cols), "1..=4 columns");
+        let gu = |m: &Mat| Batch {
+            slots: cols * N_USED,
+            expert_cols: cols,
+            ids: s.ids,
+            w_stride: m.stride,
+            x_stride: 2048,
+            y_stride: FF,
+            x_div: N_USED,
+            ..Batch::ONE
+        };
+        if routed {
+            mv.record_batch(r, w.gate.ty, w.gate.addr, 2048, FF, x, s.g, &gu(&w.gate));
+            mv.record_batch(r, w.up.ty, w.up.addr, 2048, FF, x, s.u, &gu(&w.up));
+            r.barrier();
+            self.swiglu(r, s.g, s.u, s.h, cols * N_USED * FF);
+            r.barrier();
+            mv.record_batch(
+                r,
+                w.down.ty,
+                w.down.addr,
+                FF as u64,
+                2048,
+                s.h,
+                s.ys,
+                &Batch {
+                    slots: cols * N_USED,
+                    expert_cols: cols,
+                    ids: s.ids,
+                    w_stride: w.down.stride,
+                    x_stride: FF,
+                    y_stride: 2048,
+                    ..Batch::ONE
+                },
+            );
+            r.barrier();
+        }
         r.dispatch(
             &self.combine,
             [8, cols, 1],

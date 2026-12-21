@@ -84,6 +84,11 @@ impl<'g> Decoder<'g> {
 
         let n_gdn = (0..N_LAYER).filter(|&i| !is_attn(i)).count() as u64;
         let mut states = arena(n_gdn * GdnState::BYTES.next_multiple_of(256))?;
+        // XT34/pool-sizing: layers whose expert weights live on HOST change the KV slot geometry.
+        let has_host_moe = (0..N_LAYER).any(|il| {
+            w.get(&format!("blk.{il}.ffn_gate_exps.weight"))
+                .is_some_and(|t| t.heap == Heap::Host)
+        });
         let buffers = || {
             Pending::new(Vec::new(), |v: Vec<Buffer>| {
                 v.into_iter().rev().for_each(free)
@@ -113,6 +118,7 @@ impl<'g> Decoder<'g> {
                 host: 0,
                 slots: kv_slots,
                 slot: 0,
+                slot_planes: 0,
             };
             caches.push(b);
             if hot < ctx {
@@ -121,7 +127,12 @@ impl<'g> Decoder<'g> {
                 hosts.push(h);
             }
             if kv_slots != 0 {
-                let sb = gpu.buffer(Heap::Device, AttnCache::slot_bytes(ctx, kv_q8, kv_slots))?;
+                let sz = if has_host_moe {
+                    AttnCache::slot_head_bytes(ctx, kv_slots)
+                } else {
+                    AttnCache::slot_bytes(ctx, kv_q8, kv_slots)
+                };
+                let sb = gpu.buffer(Heap::Device, sz)?;
                 c.slot = sb.addr;
                 slotbufs.push(sb);
             }
@@ -165,21 +176,14 @@ impl<'g> Decoder<'g> {
                 head: MixerW::from_weights(w, "blk.40.nextn.hc_head"),
             }
         });
-        let mtp = Mtp {
+        // `mut`: the kv-plane assignment below bases each layer's (and mtp's) slot planes.
+        let mut mtp = Mtp {
             weights,
             cache: mcache,
         };
-        // verify-window memory: every per-token buffer × MAX_COLS, plus the per-layer commit stores
-        let mut total = 0u64;
-        Scratch::alloc(ctx, MAX_COLS as u64, &mut |n| {
-            total += n.next_multiple_of(256);
-            Ok(0)
-        })?;
-        let store_bytes: u64 = GdnStore::BYTES
-            .iter()
-            .map(|b| b.next_multiple_of(256))
-            .sum();
-        total += n_gdn * store_bytes + STORE_BYTES;
+        // verify-window memory: every per-token buffer × MAX_COLS plus the per-layer commit stores;
+        // `wscratch_bytes` mirrors this exact total for cardfit's slot prediction.
+        let total = scratch::wscratch_bytes(ctx);
         let mut wscratch = arena(total)?;
         let ws = Scratch::alloc(ctx, MAX_COLS as u64, &mut |n| {
             wscratch.alloc(n).map(|s| s.addr)
@@ -197,6 +201,128 @@ impl<'g> Decoder<'g> {
             });
         }
         let ple_store = wscratch.alloc(STORE_BYTES)?.addr;
+        // Leave enough VRAM for prefill_alloc + shortlist (+ DEVICE_KEEP) when sizing the MoE LRU cache.
+        let pf_head = if crate::moe_cache::unify_arena() && crate::moe_cache::unify_alias() {
+            // XT28 experiment: the pool reclaims the prefill reservation (scratch is aliased out of
+            // the pool); keep only a margin for the draft shortlist + tower headroom.
+            128 << 20
+        } else {
+            // XT34: exact reserve = the prefill scratch plan + the shortlist. The old constants
+            // (520/460 MiB) stranded ~22 MiB ≈ 13 expert slots in the pool sizing; measured actuals
+            // at serving geometry are scratch 419.4 + PLE/pstep ~16 + shortlist 78.8 = ~514 MiB. The shortlist term
+            // is a configured constant (default `--shortlist` 40960 / cap 8192 → 78.8 MiB measured,
+            // rounded up to 80): both terms are allocated after the pool at load under the same
+            // check, so a config that raises the shortlist must re-audit this constant.
+            // + PLE rows (pf_max * 2048 * 4 B on BAR) + pstep (rounded up): these BAR
+            // allocations also draw on the device budget and were missing from the first
+            // XT34 pass, leaving the post-pool shortlist allocation ~14 MiB short.
+            // + 8 MiB tower margin: the vision tower's device allocation lands after the
+            // shortlist under the same budget check and failed by ~2 MiB at zero margin.
+            Self::prefill_plan(ctx, prefill::pf_max()).bytes()
+                + u64::from(prefill::pf_max()) * 2048 * 4
+                + (1 << 20)
+                + (88 << 20)
+        };
+        let kv_planes_per = if has_host_moe && kv_slots != 0 {
+            AttnCache::slot_planes_bytes(kv_q8, kv_slots).next_multiple_of(256)
+        } else {
+            0
+        };
+        let kv_planes_total = 11 * kv_planes_per;
+        // XT29: with the scratch-pool experiment on, the planes move to the prefill scratch tail and
+        // the pool keeps its full slot count (`kv_planes_bytes = 0`). Feasibility: extension window
+        // [0, res_off), residual region, and the planes at the tail must not overlap.
+        let scratch_pool = crate::moe_cache::scratch_pool()
+            && {
+                let plan = Self::prefill_plan(ctx, prefill::pf_max());
+                let mut res_off = 0u64;
+                let mut res_sz = 0u64;
+                for (name, sz) in &plan.regions {
+                    if name.contains("residual") {
+                        res_sz = *sz;
+                        break;
+                    }
+                    res_off += sz;
+                }
+                let ok = res_off + res_sz + kv_planes_total <= plan.bytes();
+                if !ok {
+                    eprintln!(
+                        "MOE_SCRATCH_POOL: layout infeasible (res_off={res_off} res_sz={res_sz} planes={kv_planes_total} total={})",
+                        plan.bytes()
+                    );
+                }
+                ok
+            };
+        // XT52 (`CKPT_ASYNC=1`): device staging for async checkpoint drains, allocated BEFORE the pool
+        // so the pool honestly shrinks by its size (~66 MiB at serving geometry). Size = the
+        // ckpt_parts() total: GDN states + PLE conv window + final residual + one ring part per cache.
+        let mut ckpt_staging: Option<Buffer> = None;
+        let mut ckpt_sem: Option<gpu::vk::Semaphore> = None;
+        if std::env::var("CKPT_ASYNC").is_ok_and(|v| v == "1") {
+            let n: u64 =
+                states.buffer.size + WIN_BYTES + 8192 * 4 + caches.len() as u64 * (8 * 128 * 2);
+            match gpu
+                .buffer(Heap::Device, n)
+                .and_then(|b| gpu.timeline_semaphore(0).map(|s| (b, s)))
+            {
+                Ok((b, s)) => {
+                    eprintln!(
+                        "CKPT_ASYNC: device staging {:.1} MiB @ {:#x} allocated before pool sizing",
+                        n as f64 / (1 << 20) as f64,
+                        b.addr
+                    );
+                    ckpt_staging = Some(b);
+                    ckpt_sem = Some(s);
+                }
+                Err(e) => eprintln!("CKPT_ASYNC: staging alloc failed ({e}); sync drains"),
+            }
+        }
+        // Drift visibility (P2.0b): the actual leftover at pool sizing — compare against the
+        // cardfit prediction logged at startup.
+        eprintln!(
+            "pool sizing: free={} MiB pf_head={} keep={}",
+            gpu.budget(Heap::Device)?.free() >> 20,
+            pf_head >> 20,
+            gpu::device_keep() >> 20
+        );
+        let moe_cache = crate::moe_cache::MoeCache::new(
+            gpu,
+            w,
+            &mut layers,
+            pf_head,
+            if scratch_pool { 0 } else { kv_planes_total },
+        )?;
+        if kv_planes_total > 0 {
+            if scratch_pool && moe_cache.is_some() {
+                // XT29: plane bases are assigned when the scratch is attached (prefill/run.rs).
+            } else if let Some(ref mc) = moe_cache {
+                let base = mc.kv_planes_base();
+                let mut idx = 0u64;
+                for l in &mut layers {
+                    if let Mixer::Attn(_, ref mut c) = l.mixer {
+                        c.slot_planes = base + idx * kv_planes_per;
+                        idx += 1;
+                    }
+                }
+                mtp.cache.slot_planes = base + idx * kv_planes_per;
+            } else {
+                // MoeCache was skipped (too few slots); fall back to dedicated full slotbufs.
+                for b in slotbufs.drain(..) {
+                    gpu.free(b);
+                }
+                let full_sz = AttnCache::slot_bytes(ctx, kv_q8, kv_slots);
+                for l in &mut layers {
+                    if let Mixer::Attn(_, ref mut c) = l.mixer {
+                        let sb = gpu.buffer(Heap::Device, full_sz)?;
+                        c.slot = sb.addr;
+                        slotbufs.push(sb);
+                    }
+                }
+                let sb = gpu.buffer(Heap::Device, full_sz)?;
+                mtp.cache.slot = sb.addr;
+                slotbufs.push(sb);
+            }
+        }
         let d = Decoder {
             mpos: mpos.map(Pending::commit),
             mpos_tail: (0, 0),
@@ -217,14 +343,22 @@ impl<'g> Decoder<'g> {
             ),
             hosts: hosts.commit(),
             host_spare: Vec::new(),
-            packed_spare: Vec::new(),
-            packed_prefix: 0,
+            page_store: Vec::new(),
+            page_index: Default::default(),
+            seated_pages: Vec::new(),
+            store_tick: 0,
+            page_stats: Default::default(),
             park_keep: HOST_KEEP,
+            force_copy_park: false,
             tier: Default::default(),
             kv_slots,
             slotbufs: slotbufs.commit(),
             // the maps are emptied by the first submission
             slot_top: [u32::MAX; 2],
+            // XT29: only when the gate is on AND the layout is feasible — an infeasible run keeps
+            // its planes in the pool tail, and attach must not move them into the scratch.
+            scratch_planes_per: if scratch_pool { kv_planes_per } else { 0 },
+            scratch_planes_total: if scratch_pool { kv_planes_total } else { 0 },
             step: step.commit(),
             scratch: scratch.commit(),
             states: states.commit(),
@@ -257,15 +391,29 @@ impl<'g> Decoder<'g> {
             cmd_flush: None,
             h_src: HSrc::Zero,
             win_pos: 0,
+            step_tick: 0,
             mtp_pos: 0,
             cmd_draft: HashMap::new(),
             cmd_quiet: None,
             short: None,
             slots: Vec::new(),
             slot_free: Vec::new(),
+            ckpt_staging,
+            ckpt_sem,
+            ckpt_drain_val: 0,
+            ckpt_cmds: None,
             pf: None,
             replica: None,
             pf_last: (0, 0),
+            moe_cache,
+            cmd_split: None,
+            cmd_quiet_split: None,
+            cmd_win_split: [None, None, None, None],
+            cmd_winq_split: [None, None, None, None],
+            phases_on: false,
+            ph_tier: Vec::new(),
+            ph_ensure: Vec::new(),
+            ph_run: Vec::new(),
             ahead: Vec::new(),
             trace: Default::default(),
             pf_sel: None,

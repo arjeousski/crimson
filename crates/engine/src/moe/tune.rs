@@ -56,6 +56,9 @@ impl MoeKernels {
 #[test]
 #[ignore = "needs the GPU"]
 fn route_bits() {
+    if !crate::gpu_test_room() {
+        return;
+    }
     // All equal, repeated maxima within/across waves, monotone, skewed and random inputs.
     const ROWS: usize = 256;
     let mut seed = 17u32;

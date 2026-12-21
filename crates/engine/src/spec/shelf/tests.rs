@@ -42,12 +42,69 @@ fn custom_limits() {
     assert_eq!(victims(&shelf, 0, B, 1, None, false, false), None);
 }
 
+#[test]
+fn victims_never_pick_a_resident_entry() {
+    // Lazy-park invariant 2: a resident entry (its payload is still in the
+    // decoder's planes — the only copy) is never an eviction candidate, even
+    // when it is the least valuable by retention. Its small charge still counts
+    // against the budget; if excluding it makes room impossible, the refusal
+    // stands instead of evicting it.
+    let shelf = [e(1, 1, false), e_res(1, 2), e(1, 3, false)];
+    // 2.5 GiB budget + 1 GiB incoming: two entries must go. Retention order
+    // (equal tokens → oldest first) takes index 0, then the walk skips the
+    // resident (index 1) and takes index 2.
+    assert_eq!(
+        victims(&shelf, 3, 5 << 29, 1 << 30, None, false, false),
+        Some(vec![0, 2])
+    );
+    // Only a resident left and still no room: refusal, not eviction of it.
+    let only = [e_res(1, 1)];
+    assert_eq!(
+        victims(&only, 3, 1 << 30, 1 << 30, None, false, false),
+        None
+    );
+}
+
+#[test]
+fn retained_checkpoints_keeps_newest_n() {
+    let live = [100, 200, 300, 400, 500];
+    let (retained, drop) = retained_checkpoints(&live, &[], 2);
+    assert_eq!(retained, [400, 500]);
+    assert_eq!(drop, [100, 200, 300]);
+    // cap at/above the count: no-op
+    let (retained, drop) = retained_checkpoints(&live, &[], 48);
+    assert_eq!(retained, live);
+    assert!(drop.is_empty());
+}
+
+#[test]
+fn retained_checkpoints_protected_always_kept() {
+    // Protected checkpoints survive even above the cap; oldest unprotected go first.
+    let live = [100, 200, 300, 400, 500];
+    let (retained, drop) = retained_checkpoints(&live, &[100, 500], 2);
+    assert_eq!(retained, [100, 400, 500]);
+    assert_eq!(drop, [200, 300]);
+    // cap 0: only protected remain
+    let (retained, drop) = retained_checkpoints(&live, &[500], 0);
+    assert_eq!(retained, [500]);
+    assert_eq!(drop, [100, 200, 300, 400]);
+}
+
 fn e(gib: u64, used: u64, handed: bool) -> Entry {
     Entry {
         bytes: gib << 30,
         tokens: 1000,
         used,
         handed,
+        resident: false,
+    }
+}
+
+/// A lazy-park entry: its payload is still in the decoder's planes.
+fn e_res(gib: u64, used: u64) -> Entry {
+    Entry {
+        resident: true,
+        ..e(gib, used, false)
     }
 }
 
@@ -125,7 +182,9 @@ fn room() {
 }
 
 fn candidate(used: u64) -> Candidate {
-    Candidate::new(60, used, false, vec![1, 2, 4, 8, 9], &[1, 8])
+    // tokens passed explicitly (B4): the fixture has no seq, so use the value the
+    // old slots.last()-derived field carried.
+    Candidate::new(60, 9, used, false, false, vec![1, 2, 4, 8, 9], &[1, 8])
 }
 
 #[test]
@@ -193,7 +252,15 @@ fn shelf_floor_includes_protected_checkpoint_before_refusal() {
     // payload. The diagnostic must still include the pin as well as the end.
     let slot = 66_213_888;
     let base = 1_141_899_264 + 90_027 * 4;
-    let c = Candidate::new(base + 3 * slot, 1, false, vec![2048, 8192, 90027], &[2048]);
+    let c = Candidate::new(
+        base + 3 * slot,
+        90_027,
+        1,
+        false,
+        false,
+        vec![2048, 8192, 90027],
+        &[2048],
+    );
     let floor = c.minimum(slot).bytes;
     assert_eq!(floor, 1_274_687_148);
     for cap in [floor - 1, floor, floor + 1] {
@@ -202,4 +269,30 @@ fn shelf_floor_includes_protected_checkpoint_before_refusal() {
             cap >= floor
         );
     }
+}
+
+#[test]
+fn spread_thinning_drops_evenly_across_the_session() {
+    // 10 checkpoints at 1024-token spacing; keep newest, drop 4. Min-gap would cluster in
+    // the dense tail; spread picks evenly across the length (indices j*n/k into [0..n)).
+    let l: Vec<u32> = (1..=10).map(|i| i * 1024).collect();
+    let drop = checkpoint_victims_spread(&l, 4);
+    assert_eq!(drop, vec![1024, 3072, 5120, 7168]);
+    // The newest checkpoint is never dropped.
+    assert!(!drop.contains(&10240));
+    // k == n drops all but the newest; k == 0 drops nothing.
+    assert_eq!(checkpoint_victims_spread(&l, 9).len(), 9);
+    assert!(checkpoint_victims_spread(&l, 0).is_empty());
+}
+
+#[test]
+fn retention_cap_exempts_small_sessions() {
+    // Under 64k every checkpoint is kept regardless of the configured cap: small
+    // entries park cheaply and never cause the saturation the cap exists for.
+    assert_eq!(retention_cap(4096, Some(8)), CKPT_SLOTS);
+    assert_eq!(retention_cap(65535, Some(8)), CKPT_SLOTS);
+    // At/over 64k the configured cap applies (None = no cap beyond the slot limit).
+    assert_eq!(retention_cap(65536, Some(8)), 8);
+    assert_eq!(retention_cap(200000, Some(8)), 8);
+    assert_eq!(retention_cap(200000, None), CKPT_SLOTS);
 }

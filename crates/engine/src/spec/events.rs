@@ -91,6 +91,7 @@ impl Stats {
         self.unparked |= next.unparked;
         self.swap_s += next.swap_s;
         self.evicted += next.evicted;
+        self.trimmed += next.trimmed;
         self.thinned += next.thinned;
         self.forked |= next.forked;
         self.switched |= next.switched;

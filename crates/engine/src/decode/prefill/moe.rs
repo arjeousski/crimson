@@ -62,7 +62,11 @@ impl<'g> Decoder<'g> {
             exp_kernel(w.down.ty),
         );
         let (kg, ku, kd) = match kernels {
-            (Some(a), Some(b), Some(c)) if !pf.moe_mv => (a, b, c),
+            (Some(a), Some(b), Some(c))
+                if !pf.moe_mv && w.gate.stride != 0 && w.up.stride != 0 && w.down.stride != 0 =>
+            {
+                (a, b, c)
+            }
             _ => {
                 // routed experts as f32 mat-vecs over the hit lists (slot = token × 8 + hit)
                 r.phase("moe_gate_up");

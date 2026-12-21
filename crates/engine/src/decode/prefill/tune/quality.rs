@@ -75,6 +75,9 @@ fn report(name: &str, a: &Logits, b: &Logits, ids: &[u32]) {
 #[test]
 #[ignore = "needs the GPU and model"]
 fn q8_paths() {
+    if !crate::gpu_test_room() {
+        return;
+    }
     let wide_chunk = pf_max() as usize;
     assert!(wide_chunk > 512, "set PF_MAX_TOK=2048");
     assert_eq!(prefill_format(), PrefillFormat::F16, "set PF_F16=1");

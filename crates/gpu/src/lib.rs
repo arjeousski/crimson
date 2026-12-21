@@ -18,7 +18,7 @@
 #[macro_use(eprintln)]
 extern crate stdio;
 
-use ash::vk;
+pub use ash::vk;
 use std::{ffi::CStr, fmt, marker::PhantomData};
 
 mod error;
@@ -30,13 +30,16 @@ mod pick;
 pub use error::{Error, Result, lost};
 use error::{FAULT_EXT, VkCtx, check_lost, vk_error};
 pub use memory::*;
-pub use pick::{DeviceInfo, devices, select_device, validate_device};
+pub use pick::{DeviceInfo, devices, select_device, set_vram_cap, validate_device, vram_cap};
 mod exec;
+pub use exec::ReusableCmd;
 mod staging;
 #[cfg(feature = "transfer-profile")]
 mod transfer;
 pub use staging::*;
+pub mod dma;
 mod record;
+pub use dma::{DmaCat, dma_enabled, dma_note, dma_snapshot};
 pub mod roofline;
 pub use record::*;
 
@@ -47,9 +50,12 @@ pub fn gib(b: u64) -> f64 {
 /// Which memory a buffer lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Heap {
-    /// Device-local, not host visible (the 23 GiB heap). Weights, KV, state, scratch.
+    /// Device-local, not host visible (the full-VRAM heap on the engine box). Weights, KV, state, scratch.
     Device,
-    /// Device-local and host-visible (1 GiB BAR, no Resizable BAR on this machine). Mapped, coherent.
+    /// Device-local and host-visible. Mapped, coherent. (On the engine box the
+    /// aperture is full-VRAM sized — BAR0 32 GiB, visible == total VRAM, a single
+    /// device-local heap (verified 2026-12-11) — so Bar and Device draw on the same
+    /// heap budget there; the 1 GiB window is the no-Resizable-BAR case.)
     Bar,
     /// Host memory (GTT), host-visible, cached, coherent. Staging and read-back.
     Host,
@@ -91,6 +97,7 @@ pub struct Gpu {
     pub device: ash::Device,
     pdev: vk::PhysicalDevice,
     queue: vk::Queue,
+    dma_queue: vk::Queue,
     pub queue_family: u32,
     cmd_pool: vk::CommandPool,
     query_pool: vk::QueryPool,
@@ -244,13 +251,18 @@ impl Gpu {
                 exts.push(FAULT_EXT.as_ptr());
             }
 
-            let prio = [1.0f32; 1 + cfg!(feature = "queue-probe") as usize];
-            if qf[queue_family as usize].queue_count < prio.len() as u32 {
+            let n_queues = if qf[queue_family as usize].queue_count >= 2 {
+                2
+            } else {
+                1
+            };
+            let prio = [1.0f32, 0.5f32];
+            if cfg!(feature = "queue-probe") && n_queues < 2 {
                 return Err(Error::Missing("second compute queue for probe".into()));
             }
             let qci = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
-                .queue_priorities(&prio)];
+                .queue_priorities(&prio[..n_queues])];
             let f10 = vk::PhysicalDeviceFeatures::default()
                 .shader_int64(true)
                 .shader_int16(true)
@@ -302,6 +314,11 @@ impl Gpu {
                 .ctx("vkCreateDevice")?;
             let undo_device = Rollback(Some(|| device.destroy_device(None)));
             let queue = device.get_device_queue(queue_family, 0);
+            let dma_queue = if qf[queue_family as usize].queue_count >= 2 {
+                device.get_device_queue(queue_family, 1)
+            } else {
+                queue
+            };
             let cmd_pool = device
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
@@ -353,6 +370,7 @@ impl Gpu {
                 device,
                 pdev,
                 queue,
+                dma_queue,
                 queue_family,
                 cmd_pool,
                 query_pool,

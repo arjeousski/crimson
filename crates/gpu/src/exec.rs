@@ -4,6 +4,11 @@ use super::*;
 #[cfg(feature = "queue-probe")]
 mod probe;
 
+pub struct ReusableCmd {
+    cb: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+
 impl Gpu {
     /// Creates a compute pipeline. `subgroup` is 32 or 64 (wave size, required and full);
     /// `spec` sets specialization constants 0, 1, … in order.
@@ -125,6 +130,7 @@ impl Gpu {
                 sections: false,
                 rf: None,
                 span: cfg!(feature = "transfer-profile") && !timed,
+                cat: crate::dma::DmaCat::Other,
             };
             if timed || r.span {
                 self.device
@@ -248,6 +254,193 @@ impl Gpu {
         let c = r.finish()?;
         self.run(&c)?;
         Ok(())
+    }
+
+    /// Allocates a reusable command buffer + fence for repeated short submissions.
+    pub fn reusable(&self) -> Result<ReusableCmd> {
+        unsafe {
+            let cb = self
+                .device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.cmd_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .ctx("vkAllocateCommandBuffers")?[0];
+            let fence = self
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .ctx("vkCreateFence")?;
+            Ok(ReusableCmd { cb, fence })
+        }
+    }
+
+    /// Records into `rc`, submits, and spins until completion without allocating.
+    pub fn run_reusable(&self, rc: &ReusableCmd, f: impl FnOnce(&mut Recorder<'_>)) -> Result<()> {
+        let t0 = std::time::Instant::now();
+        let mut t_wait = t0;
+        let mut waited = std::time::Duration::ZERO;
+        unsafe {
+            self.device
+                .reset_command_buffer(rc.cb, vk::CommandBufferResetFlags::empty())
+                .ctx("vkResetCommandBuffer")?;
+            self.device.reset_fences(&[rc.fence]).ctx("vkResetFences")?;
+            self.device
+                .begin_command_buffer(
+                    rc.cb,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .ctx("vkBeginCommandBuffer")?;
+            let mut r = Recorder {
+                gpu: self,
+                cb: rc.cb,
+                labels: Vec::new(),
+                marks: Vec::new(),
+                timed: false,
+                bound: vk::Pipeline::null(),
+                rf: None,
+                n_dispatch: 0,
+                n_barrier: 0,
+                span: false,
+                cat: crate::dma::DmaCat::Other,
+                sections: false,
+            };
+            f(&mut r);
+            self.device
+                .end_command_buffer(rc.cb)
+                .ctx("vkEndCommandBuffer")?;
+            let cbs = [rc.cb];
+            let res = self
+                .device
+                .queue_submit(
+                    self.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&cbs)],
+                    rc.fence,
+                )
+                .ctx("vkQueueSubmit");
+            let w = res.and_then(|_| {
+                t_wait = std::time::Instant::now();
+                let w = loop {
+                    match self.device.get_fence_status(rc.fence) {
+                        Ok(true) => break Ok(()),
+                        Ok(false) => std::hint::spin_loop(),
+                        Err(e) => {
+                            break Err(Error::Vk {
+                                call: "vkGetFenceStatus",
+                                result: e,
+                            });
+                        }
+                    }
+                };
+                waited = t_wait.elapsed();
+                w
+            });
+            let mut k = self.clock.get();
+            k.runs += 1;
+            k.wait_s += waited.as_secs_f64();
+            k.submit_s += (t0.elapsed() - waited).as_secs_f64();
+            self.clock.set(k);
+            w?;
+        }
+        Ok(())
+    }
+
+    pub fn destroy_reusable(&self, rc: ReusableCmd) {
+        unsafe {
+            self.device.destroy_fence(rc.fence, None);
+            self.device.free_command_buffers(self.cmd_pool, &[rc.cb]);
+        }
+    }
+
+    pub fn timeline_semaphore(&self, initial: u64) -> Result<vk::Semaphore> {
+        let mut tci = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(initial);
+        let ci = vk::SemaphoreCreateInfo::default().push_next(&mut tci);
+        unsafe {
+            self.device
+                .create_semaphore(&ci, None)
+                .ctx("vkCreateSemaphore")
+        }
+    }
+
+    pub fn destroy_semaphore(&self, sem: vk::Semaphore) {
+        unsafe { self.device.destroy_semaphore(sem, None) };
+    }
+
+    pub fn submit_async(
+        &self,
+        c: &Commands<'_>,
+        dma: bool,
+        wait: Option<(vk::Semaphore, u64)>,
+        signal: Option<(vk::Semaphore, u64)>,
+    ) -> Result<()> {
+        let q = if dma { self.dma_queue } else { self.queue };
+        let cbs = [c.cb];
+        let mut wait_sems = [vk::Semaphore::null()];
+        let mut wait_vals = [0u64];
+        let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let n_wait = if let Some((s, v)) = wait {
+            wait_sems[0] = s;
+            wait_vals[0] = v;
+            1
+        } else {
+            0
+        };
+        let mut sig_sems = [vk::Semaphore::null()];
+        let mut sig_vals = [0u64];
+        let n_sig = if let Some((s, v)) = signal {
+            sig_sems[0] = s;
+            sig_vals[0] = v;
+            1
+        } else {
+            0
+        };
+        let mut tsi = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_vals[..n_wait])
+            .signal_semaphore_values(&sig_vals[..n_sig]);
+        let mut si = vk::SubmitInfo::default()
+            .command_buffers(&cbs)
+            .push_next(&mut tsi);
+        if n_wait > 0 {
+            si = si
+                .wait_semaphores(&wait_sems[..n_wait])
+                .wait_dst_stage_mask(&wait_stages[..n_wait]);
+        }
+        if n_sig > 0 {
+            si = si.signal_semaphores(&sig_sems[..n_sig]);
+        }
+        unsafe {
+            self.device
+                .queue_submit(q, &[si], vk::Fence::null())
+                .ctx("vkQueueSubmit")?
+        };
+        // XT53: the buffer is now in flight without a fence — `Commands::drop` waits for
+        // device idle before freeing it if the caller never awaits the signal.
+        c.submitted
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    pub fn wait_semaphore(&self, sem: vk::Semaphore, value: u64) -> Result<()> {
+        let sems = [sem];
+        let vals = [value];
+        let wi = vk::SemaphoreWaitInfo::default()
+            .semaphores(&sems)
+            .values(&vals);
+        unsafe {
+            self.device
+                .wait_semaphores(&wi, u64::MAX)
+                .ctx("vkWaitSemaphores")
+        }
+    }
+
+    pub fn wait_idle(&self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
     }
 
     /// Copies `data` into `dst` at `offset` through host staging (any heap, ≤ 4 GiB per call).
